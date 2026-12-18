@@ -1,6 +1,19 @@
 # Folio
 
-A local Markdown reader and editor that renders documents the way modern chat apps show them: calm serif text, tidy code cards with a copy button, rounded tables, and dark mode. Folio does not upload your documents. Remote images and media can contact their hosts when they load; with no network connection, Folio renders local assets only.
+**A Markdown reader for the files your coding agents write.** Folio shows plans, reports and notes as clean rendered pages, reloads them as they change on disk, and tells you what changed while you were looking elsewhere. It is also a full editor. It runs as a Mac app or in your browser, and it never uploads your documents.
+
+![Folio showing a workspace list, changed files and a rendered plan](docs/screenshot.png)
+
+## Why Folio
+
+- **Follow along.** Turn on Follow and Folio opens each file as it is written and scrolls to the change.
+- **See what changed.** A green dot marks files that changed on disk, and a Changed list gathers them across your folders.
+- **Go back.** The Mac app keeps earlier versions of every Markdown file in an open folder, so you can compare or restore one even without git.
+- **Stay in your project.** In the Mac app, folders you choose are workspaces, each with its own tabs and file tree. A file you open from Finder lands in its workspace.
+- **Read comfortably.** Serif text, code cards with a copy button, tables, math, Mermaid diagrams, light and dark themes.
+- **Nothing to set up.** Open any `.md` file or folder. Folio adds nothing to your folders and needs no account.
+
+Remote images and media can contact their hosts when they load; with no network connection, Folio renders local assets only.
 
 [Contributor guide](CONTRIBUTING.md) · [MIT license](LICENSE)
 
