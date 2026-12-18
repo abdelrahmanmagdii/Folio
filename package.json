@@ -1,0 +1,35 @@
+{
+  "name": "folio-reader",
+  "version": "1.0.0",
+  "description": "A local Markdown reader and editor with live reload.",
+  "bin": {
+    "folio": "bin/folio.js"
+  },
+  "files": [
+    "bin",
+    "app",
+    "CONTRIBUTING.md"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-markdown": "^6.5.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/search": "^6.7.2",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.15",
+    "@lezer/highlight": "^1.2.5",
+    "@tauri-apps/cli": "^2.12.5",
+    "esbuild": "^0.25.12"
+  },
+  "scripts": {
+    "test": "node --test test/cli.test.js test/compare.test.js",
+    "build:editor": "esbuild editor/entry.js --bundle --minify --format=iife --target=es2020 --legal-comments=eof --outfile=app/vendor/folio-editor.js",
+    "app:build": "tauri build",
+    "app:dev": "tauri dev",
+    "prepublishOnly": "npm test"
+  }
+}

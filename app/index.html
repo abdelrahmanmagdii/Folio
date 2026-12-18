@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en" data-mode="light" data-theme="standard" data-font="serif" data-width="medium">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Folio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23C96442'/%3E%3Cpath d='M10 9h12M10 14h12M10 19h8M10 24h5' stroke='%23FAF9F5' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <script src="boot.js"></script>
+  <link rel="stylesheet" href="vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Files">
+      <div class="sidebar-head">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name" id="rootName">Folio</span>
+        </div>
+        <div class="sidebar-actions">
+          <button class="icon-btn" id="sidebarClose" title="Hide sidebar (⌘\)" aria-label="Hide sidebar"></button>
+        </div>
+      </div>
+      <div class="side-search">
+        <button class="search-trigger" id="quickOpenBtn">
+          <span class="search-icon" aria-hidden="true"></span>
+          <span>Find a file</span>
+          <kbd>⌘P</kbd>
+        </button>
+        <button class="icon-btn" id="newFileBtn" title="New file" aria-label="New file" hidden></button>
+        <button class="icon-btn" id="openBtn" title="Open file" aria-label="Open file" hidden></button>
+      </div>
+      <section class="changed-box" id="changedBox" aria-label="Changed files" hidden></section>
+      <nav class="tree" id="tree"></nav>
+      <div class="side-switch" id="sideSwitch" hidden>
+        <div class="switch-menu" id="switchMenu" role="menu" aria-label="Recent locations" hidden></div>
+        <button class="switch-btn" id="switchBtn" aria-haspopup="menu" aria-expanded="false"></button>
+      </div>
+    </aside>
+    <div class="scrim" id="scrim"></div>
+
+    <main class="main" id="main">
+      <header class="topbar" id="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn" id="sidebarOpen" title="Show sidebar (⌘\)" aria-label="Show sidebar"></button>
+          <div class="crumbs" id="crumbs"></div>
+          <div class="tabbar" id="tabbar" role="tablist" aria-label="Open documents" hidden></div>
+        </div>
+        <div class="topbar-right">
+          <span class="meta" id="docMeta"></span>
+          <button class="save-status" id="saveStatus" hidden></button>
+          <div class="seg seg-sm view-seg" role="group" aria-label="View">
+            <button id="viewRead" data-view="read" class="on" title="Read (⌘⇧E switches)" aria-pressed="true"></button>
+            <button id="viewSplit" data-view="split" title="Edit with live preview" aria-pressed="false"></button>
+            <button id="viewWrite" data-view="write" title="Edit without preview" aria-pressed="false"></button>
+          </div>
+          <button class="icon-btn" id="followBtn" title="Follow changes: show each file as it’s written" aria-label="Follow changes" aria-pressed="false"></button>
+          <button class="icon-btn" id="copyBtn" title="Copy Markdown" aria-label="Copy Markdown"></button>
+          <button class="icon-btn" id="printBtn" title="Print or save as PDF" aria-label="Print"></button>
+          <button class="icon-btn" id="settingsBtn" title="Reading settings" aria-label="Reading settings" aria-expanded="false"></button>
+        </div>
+      </header>
+
+      <div class="banner" id="banner" role="alert" hidden></div>
+
+      <div class="workspace" id="workspace">
+        <section class="editor-pane" id="editorPane" aria-label="Editor">
+          <div class="toolbar" id="toolbar" role="toolbar" aria-label="Formatting"></div>
+          <div class="editor-host" id="editorHost"></div>
+          <div class="statusbar" id="statusbar"><span id="cursorPos"></span><span id="wordCount"></span></div>
+        </section>
+        <div class="resizer" id="resizer" role="separator" aria-orientation="vertical" aria-label="Resize editor" tabindex="0"></div>
+        <div class="reader" id="reader">
+          <div class="reader-gutter"></div>
+          <article class="doc" id="doc"></article>
+          <div class="rail">
+            <section class="notes" id="notes" aria-label="Comments" hidden></section>
+            <aside class="toc" id="toc" aria-label="On this page"></aside>
+          </div>
+        </div>
+      </div>
+      <div class="review-bar" id="reviewBar" role="toolbar" aria-label="Changes and comments" hidden></div>
+    </main>
+  </div>
+
+  <div class="popover" id="settings" hidden></div>
+
+  <div class="modal" id="quickOpen" hidden>
+    <div class="modal-card" role="dialog" aria-label="Find a file">
+      <input id="quickInput" type="text" placeholder="Search files by name or text" autocomplete="off" spellcheck="false">
+      <ul id="quickList" class="quick-list" role="listbox"></ul>
+    </div>
+  </div>
+
+  <div class="modal" id="history" hidden>
+    <div class="modal-card history-card" role="dialog" aria-labelledby="historyTitle">
+      <div class="history-head">
+        <div><h2 id="historyTitle"></h2><p id="historySub"></p></div>
+        <button type="button" class="text-btn" id="historyClose">Done</button>
+      </div>
+      <div class="history-body">
+        <ul id="historyList" class="quick-list history-list" role="listbox" tabindex="0" aria-label="Versions"></ul>
+        <div class="history-view">
+          <pre id="historyText" class="history-text"></pre>
+          <div class="history-actions" id="historyActions"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <button type="button" class="cmt-add" id="cmtAdd" hidden></button>
+  <div class="cmt-box" id="cmtBox" role="dialog" aria-label="Comment" hidden>
+    <p class="cmt-quote" id="cmtQuote"></p>
+    <textarea id="cmtText" rows="3" placeholder="What should change here?" aria-label="Your comment"></textarea>
+    <div class="cmt-actions">
+      <button type="button" class="text-btn" id="cmtDelete" hidden>Delete</button>
+      <span class="grow"></span>
+      <button type="button" class="text-btn" id="cmtCancel">Cancel</button>
+      <button type="button" class="btn primary" id="cmtSave">Comment</button>
+    </div>
+  </div>
+
+  <div class="drop-overlay" id="dropOverlay" hidden><div>Drop to open</div></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="vendor/marked.js"></script>
+  <script src="vendor/purify.min.js"></script>
+  <script src="vendor/highlight.min.js"></script>
+  <script src="vendor/katex/katex.min.js"></script>
+  <script src="compare.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>

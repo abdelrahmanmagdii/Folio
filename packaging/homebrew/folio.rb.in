@@ -1,0 +1,24 @@
+# Homebrew cask for Folio. scripts/release-mac.sh fills this in and writes dist/folio.rb;
+# put that in your tap (a repository named homebrew-tap, in its Casks/ folder).
+cask "folio" do
+  version "{{VERSION}}"
+  sha256 "{{SHA256}}"
+
+  url "{{URL}}"
+  name "Folio"
+  desc "Markdown reader for reviewing files that people and AI agents write"
+  homepage "{{HOMEPAGE}}"
+
+  depends_on macos: ">= :big_sur"
+  depends_on arch: :arm64
+
+  app "Folio.app"
+
+  zap trash: [
+    "~/Library/Application Support/app.folio.reader",
+    "~/Library/Caches/app.folio.reader",
+    "~/Library/Preferences/app.folio.reader.plist",
+    "~/Library/Saved Application State/app.folio.reader.savedState",
+    "~/Library/WebKit/app.folio.reader",
+  ]
+end
