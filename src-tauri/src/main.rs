@@ -21,65 +21,43 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWin
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
-/// A folder open in a window: a project, or the folder of a file opened on its own
-/// (shown with its sibling files). A window's tabs can only read and write inside its folders.
+/// A folder open in a window. Either a workspace (`single` false: all its Markdown files are
+/// listed, and it's watched to any depth), or the folder of a loose file, one outside every
+/// workspace (`single`: only that folder's own files are listed and watched). A window's tabs
+/// can only read and write inside its folders.
 pub struct Root {
     pub id: u32,
     pub path: PathBuf,
     pub single: bool,
-    /// A file opened on its own (may be a non-Markdown file you chose explicitly).
-    pub initial: Option<String>,
+    /// Files opened on purpose that the listing leaves out (see files::list_markdown).
+    pub extra: Vec<String>,
     pub files: Vec<String>,
-    /// For a file opened on its own: the subfolders the sidebar shows, and the ones opened there
-    /// (those are listed and watched too). A project's folders come from its files.
-    pub folders: Vec<String>,
-    pub open: Vec<String>,
-    watcher: Option<notify::RecommendedWatcher>,
+    /// Watches the folder while the window has it (dropping it stops watching).
+    _watcher: Option<notify::RecommendedWatcher>,
 }
 
 impl Root {
     /// Read the folder again. Returns whether what the sidebar lists has changed.
     pub fn relist(&mut self) -> bool {
-        let (files, folders) = if self.single {
-            // Opened subfolders that were deleted or renamed since drop out.
-            let (keep, dropped): (Vec<String>, Vec<String>) =
-                std::mem::take(&mut self.open).into_iter().partition(|d| files::open_dir(&self.path, d).is_some());
-            self.open = keep;
-            for d in dropped {
-                watch::also(self.watcher.as_mut(), &self.path.join(d), false);
-            }
-            files::list_open(&self.path, &self.open, self.initial.as_deref())
-        } else {
-            (files::list_markdown(&self.path, false, self.initial.as_deref()), Vec::new())
-        };
-        let changed = files != self.files || folders != self.folders;
+        let files = files::list_markdown(&self.path, self.single, &self.extra);
+        let changed = files != self.files;
         self.files = files;
-        self.folders = folders;
         changed
     }
 
-    /// Open these subfolders (and close the others) under a file opened on its own.
-    /// Ones that aren't real folders inside this folder are left out.
-    fn set_open(&mut self, dirs: &[String]) {
-        if !self.single {
-            return;
+    /// A file opened on purpose: list it even if the listing leaves it out. Returns whether it's new.
+    fn add_extra(&mut self, rel: &str) -> bool {
+        if self.files.iter().any(|f| f == rel) {
+            return false;
         }
-        let mut next: Vec<String> = dirs.iter().filter_map(|d| files::open_dir(&self.path, d)).collect();
-        next.sort();
-        next.dedup();
-        next.truncate(files::MAX_OPEN_DIRS);
-        for d in self.open.iter().filter(|d| !next.contains(d)) {
-            watch::also(self.watcher.as_mut(), &self.path.join(d), false);
-        }
-        for d in next.iter().filter(|d| !self.open.contains(d)) {
-            watch::also(self.watcher.as_mut(), &self.path.join(d), true);
-        }
-        self.open = next;
-        self.relist();
+        self.extra.push(rel.to_owned());
+        self.files.push(rel.to_owned());
+        self.files.sort();
+        true
     }
 
     fn tree(&self) -> Tree {
-        Tree { files: self.files.clone(), folders: self.folders.clone(), open: self.open.clone() }
+        Tree { files: self.files.clone() }
     }
 }
 
@@ -87,17 +65,24 @@ impl Root {
 #[derive(serde::Serialize, Default)]
 struct Tree {
     files: Vec<String>,
-    folders: Vec<String>,
-    open: Vec<String>,
 }
 
-/// Something the page should open in a tab: a file of one of its folders, or (path None) a
-/// folder's first file. `here` replaces the current tab instead of adding one.
+/// Something the page should open: a file of one of its folders, or (path None) a workspace to
+/// show. `here` replaces the tab in front, when that's in the same workspace, instead of adding
+/// one. `fresh`: the workspace was just added.
 #[derive(serde::Serialize, Clone)]
 pub struct Pending {
     root: u32,
     path: Option<String>,
     here: bool,
+    fresh: bool,
+}
+
+/// A file as the page names it: one of its window's folders, and a path inside it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+struct Spot {
+    root: u32,
+    path: String,
 }
 
 #[derive(Default)]
@@ -106,6 +91,8 @@ pub struct Win {
     pending: Vec<Pending>,
     /// The folder of the tab in front.
     active: Option<u32>,
+    /// The spaces whose remembered tabs this window has taken (a workspace, or None for the loose files).
+    taken: HashSet<Option<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -121,7 +108,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// The projects and recent files list, read from disk the first time it's needed.
+    /// The workspaces and recent files, read from disk the first time they're needed.
     pub fn recents(&self, app: &AppHandle) -> std::sync::MutexGuard<'_, recents::Recents> {
         let mut r = self.recents.lock().unwrap();
         if !r.loaded {
@@ -133,11 +120,28 @@ impl AppState {
 
 type Res<T> = Result<T, String>;
 
-/// (folder, single, initial) of one of this window's folders.
-fn root_of(state: &AppState, label: &str, id: u32) -> Res<(PathBuf, bool, Option<String>)> {
+/// (folder, single, files opened on purpose) of one of this window's folders.
+fn root_of(state: &AppState, label: &str, id: u32) -> Res<(PathBuf, bool, Vec<String>)> {
     let wins = state.windows.lock().unwrap();
     let r = wins.get(label).and_then(|w| w.roots.iter().find(|r| r.id == id)).ok_or("That folder isn’t open in this window.")?;
-    Ok((r.path.clone(), r.single, r.initial.clone()))
+    Ok((r.path.clone(), r.single, r.extra.clone()))
+}
+
+/// This window's folder for `dir` (a workspace, or a loose file's folder), opened if it isn't yet.
+fn ensure_root(app: &AppHandle, w: &mut Win, label: &str, dir: &Path, single: bool) -> u32 {
+    if let Some(r) = w.roots.iter().find(|r| r.path == dir && r.single == single) {
+        return r.id;
+    }
+    let id = app.state::<AppState>().next_root.fetch_add(1, Ordering::Relaxed) + 1;
+    let watcher = watch::start(app.clone(), label.to_owned(), id, dir.to_owned(), single);
+    let mut r = Root { id, path: dir.to_owned(), single, extra: Vec::new(), files: Vec::new(), _watcher: watcher };
+    r.relist();
+    if let Some(base) = history::base(app) {
+        history::take_all(base, dir.to_owned(), r.files.clone());
+    }
+    w.roots.push(r);
+    log::log(app, format!("  new folder {id} in window {label}: {}", dir.display()));
+    id
 }
 
 /* ------------------------------------------------------------ commands */
@@ -147,7 +151,6 @@ struct RootInfo {
     id: u32,
     name: String,
     root: String,
-    initial: Option<String>,
     single: bool,
 }
 
@@ -159,13 +162,7 @@ fn roots(win: WebviewWindow, state: State<AppState>) -> Vec<RootInfo> {
         .map(|w| {
             w.roots
                 .iter()
-                .map(|r| RootInfo {
-                    id: r.id,
-                    name: r.path.file_name().and_then(|s| s.to_str()).unwrap_or("Folio").to_owned(),
-                    root: r.path.display().to_string(),
-                    initial: r.initial.clone(),
-                    single: r.single,
-                })
+                .map(|r| RootInfo { id: r.id, name: name_of(&r.path), root: r.path.display().to_string(), single: r.single })
                 .collect()
         })
         .unwrap_or_default()
@@ -194,25 +191,6 @@ fn list_tree(win: WebviewWindow, state: State<AppState>, root: u32) -> Res<Tree>
     Ok(wins.get(win.label()).and_then(|w| w.roots.iter().find(|r| r.id == root)).map(Root::tree).unwrap_or_default())
 }
 
-/// The subfolders open in the sidebar under a file opened on its own (the page sends the whole
-/// set each time). They are listed and watched like the file's own folder. They're inside the
-/// folder the window can already read, and nothing in a subfolder is read before it's opened.
-#[tauri::command]
-fn set_open_dirs(win: WebviewWindow, state: State<AppState>, root: u32, dirs: Vec<String>) -> Res<Tree> {
-    let mut wins = state.windows.lock().unwrap();
-    let r = wins
-        .get_mut(win.label())
-        .and_then(|w| w.roots.iter_mut().find(|r| r.id == root))
-        .ok_or("That folder isn’t open in this window.")?;
-    let before = r.files.clone();
-    r.set_open(&dirs);
-    let added: Vec<String> = r.files.iter().filter(|f| !before.contains(f)).cloned().collect();
-    if let (false, Some(base)) = (added.is_empty(), history::base(win.app_handle())) {
-        history::take_all(base, r.path.clone(), added);
-    }
-    Ok(r.tree())
-}
-
 /// Lines of the folder's listed Markdown files that contain `query` (see files::search).
 #[tauri::command]
 async fn search_files(win: WebviewWindow, state: State<'_, AppState>, root: u32, query: String) -> Res<Vec<files::Hit>> {
@@ -227,8 +205,8 @@ async fn search_files(win: WebviewWindow, state: State<'_, AppState>, root: u32,
 /// The file's bytes, preceded by its modification time (8 bytes, f64 little-endian, ms).
 #[tauri::command]
 async fn read_file(win: WebviewWindow, state: State<'_, AppState>, root: u32, path: String) -> Res<Response> {
-    let (dir, _, initial) = root_of(&state, win.label(), root)?;
-    let (data, mtime) = files::read(&dir, &path, initial.as_deref()).inspect_err(|e| {
+    let (dir, _, extra) = root_of(&state, win.label(), root)?;
+    let (data, mtime) = files::read(&dir, &path, &extra).inspect_err(|e| {
         log::log(win.app_handle(), format!("read {} in {}: {e}", path, dir.display()));
     })?;
     let mut out = Vec::with_capacity(data.len() + 8);
@@ -376,15 +354,15 @@ fn doc_state(win: WebviewWindow, state: State<AppState>, title: String, dirty: b
     }
 }
 
-/* ------------------------------------------------------------ projects and recent files */
+/* ------------------------------------------------------------ workspaces and recent files */
 
 #[derive(serde::Serialize)]
-struct RecentProject {
+struct WorkspaceRow {
     path: String,
     name: String,
     place: String,
-    pinned: bool,
-    current: bool,
+    /// Not there now: deleted, or on a drive that isn't connected. It stays listed until you remove it.
+    missing: bool,
 }
 #[derive(serde::Serialize)]
 struct RecentDoc {
@@ -398,30 +376,31 @@ struct RecentDoc {
 }
 #[derive(serde::Serialize)]
 struct RecentList {
-    projects: Vec<RecentProject>,
+    workspaces: Vec<WorkspaceRow>,
     files: Vec<RecentDoc>,
 }
 
 fn name_of(p: &Path) -> String {
-    p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_owned()
+    p.file_name().and_then(|s| s.to_str()).map(str::to_owned).unwrap_or_else(|| p.display().to_string())
 }
 
 #[tauri::command]
-fn recents(app: AppHandle, win: WebviewWindow, state: State<AppState>) -> RecentList {
-    let current = {
-        let wins = state.windows.lock().unwrap();
-        wins.get(win.label())
-            .and_then(|w| w.roots.iter().find(|r| Some(r.id) == w.active))
-            .filter(|r| !r.single)
-            .map(|r| r.path.clone())
-    };
+fn recents(app: AppHandle, state: State<AppState>) -> RecentList {
     let mut r = state.recents(&app);
-    // Files and folders that were deleted since leave the list for good.
+    // Files that were deleted since leave the list for good.
     if r.prune() {
         r.save(&app);
     }
-    let mut projects: Vec<&recents::Project> = r.projects.iter().filter(|p| p.path.is_dir()).collect();
-    projects.sort_by_key(|p| !p.pinned); // pinned first; otherwise folders keep their places
+    let workspaces = r
+        .workspaces
+        .iter()
+        .map(|w| WorkspaceRow {
+            path: w.path.display().to_string(),
+            name: name_of(&w.path),
+            place: recents::display(&app, w.path.parent().unwrap_or(&w.path)),
+            missing: !w.path.is_dir(),
+        })
+        .collect();
     let doc = |f: &recents::RecentFile| {
         let parent = f.path.parent().unwrap_or(&f.path);
         RecentDoc {
@@ -434,32 +413,20 @@ fn recents(app: AppHandle, win: WebviewWindow, state: State<AppState>) -> Recent
         }
     };
     let files = r.files.iter().filter(|f| f.path.is_file()).map(doc).collect();
-    RecentList {
-        projects: projects
-            .iter()
-            .map(|p| RecentProject {
-                path: p.path.display().to_string(),
-                name: name_of(&p.path),
-                place: recents::display(&app, p.path.parent().unwrap_or(&p.path)),
-                pinned: p.pinned,
-                current: current.as_deref() == Some(p.path.as_path()),
-            })
-            .collect(),
-        files,
-    }
+    RecentList { workspaces, files }
 }
 
-/// Reopen a listed folder or file: in this tab (`here`), a new tab, or a new window.
+/// Reopen a listed file: in this tab (`here`), a new tab, or a new window. It opens in its workspace.
 #[tauri::command]
-fn recent_open(app: AppHandle, win: WebviewWindow, state: State<AppState>, path: String, file: Option<String>, new_window: bool, here: bool) -> Res<()> {
+fn recent_open(app: AppHandle, win: WebviewWindow, state: State<AppState>, path: String, new_window: bool, here: bool) -> Res<()> {
     let p = PathBuf::from(&path);
     if !state.recents(&app).is_listed(&p) {
-        return Err("That isn’t in your recent projects or files.".into());
+        return Err("That isn’t in your recent files.".into());
     }
     if !p.exists() {
         return Err("It was moved or deleted.".into());
     }
-    open_target_with(&app, p, Some(win.label()), file, here, new_window);
+    open_target_with(&app, p, Open { from: Some(win.label().to_owned()), here, new_window });
     Ok(())
 }
 
@@ -475,23 +442,256 @@ fn recent_pin(app: AppHandle, state: State<AppState>, path: String, pinned: bool
     recents::changed(&app);
 }
 
-/// The page opened a file: add it to the recent documents, and remember it as its project's current file.
+/// The page opened a file: add it to the recent documents.
 #[tauri::command]
 fn note_open(app: AppHandle, win: WebviewWindow, state: State<AppState>, root: u32, path: String) {
-    let Ok((root, single, _)) = root_of(&state, win.label(), root) else { return };
+    let Ok((root, _, _)) = root_of(&state, win.label(), root) else { return };
     let Some(full) = files::safe_resolve(&root, &path) else { return };
     // Only remember files that really are inside the folder (recents keep the path as opened).
     if files::resolved_inside(&root, &full).is_none() {
         return;
     }
-    {
-        let mut r = state.recents(&app);
-        r.note_file(&full);
-        if !single {
-            r.note_project(&root, Some(&path));
+    state.recents(&app).note_file(&full);
+    recents::changed(&app);
+}
+
+/// A workspace the page names: one on the list, and there now.
+fn listed_workspace(app: &AppHandle, state: &AppState, path: &str) -> Res<PathBuf> {
+    let p = PathBuf::from(path);
+    if !state.recents(app).is_workspace(&p) {
+        return Err("That folder isn’t one of your workspaces.".into());
+    }
+    if !p.is_dir() {
+        return Err(format!("Folio can’t find “{}”. If it’s on a drive, connect the drive and try again.", name_of(&p)));
+    }
+    Ok(p)
+}
+
+/// Take a workspace off the list. Nothing on disk changes.
+#[tauri::command]
+fn workspace_remove(app: AppHandle, state: State<AppState>, path: String) {
+    if state.recents(&app).remove_workspace(Path::new(&path)) {
+        recents::changed(&app);
+    }
+}
+
+/// Move a workspace up (negative) or down the list.
+#[tauri::command]
+fn workspace_move(app: AppHandle, state: State<AppState>, path: String, by: i32) {
+    if state.recents(&app).move_workspace(Path::new(&path), by as isize) {
+        recents::changed(&app);
+    }
+}
+
+#[tauri::command]
+fn workspace_window(app: AppHandle, state: State<AppState>, path: String) -> Res<()> {
+    let p = listed_workspace(&app, &state, &path)?;
+    open_target_with(&app, p, Open { new_window: true, ..Default::default() });
+    Ok(())
+}
+
+#[tauri::command]
+fn workspace_reveal(app: AppHandle, state: State<AppState>, path: String) -> Res<()> {
+    let p = listed_workspace(&app, &state, &path)?;
+    app.opener().reveal_item_in_dir(&p).map_err(|e| e.to_string())
+}
+
+/// "Add Folder as Workspace" on a loose file: the folder it's in becomes a workspace (at the end of
+/// the list). Returns the workspace's path. Every window then moves its tabs of that folder there.
+#[tauri::command]
+fn promote(app: AppHandle, win: WebviewWindow, state: State<AppState>, root: u32) -> Res<String> {
+    let (dir, _, _) = root_of(&state, win.label(), root)?;
+    if state.recents(&app).add_workspace(&dir) {
+        recents::changed(&app);
+    }
+    Ok(dir.display().to_string())
+}
+
+/// Where these files of this window's folders belong now, opening those folders: for a link to
+/// another file, for the tabs of a workspace you removed, and for loose files whose folder became
+/// a workspace. Each goes where `home_for` says. A path is checked like a file the page reads,
+/// so nothing outside the window's folders comes in. None for one that can't be placed.
+#[tauri::command]
+fn place(app: AppHandle, win: WebviewWindow, state: State<AppState>, items: Vec<Spot>) -> Vec<Option<Spot>> {
+    items.iter().map(|it| place_one(&app, &state, win.label(), it)).collect()
+}
+
+fn place_one(app: &AppHandle, state: &AppState, label: &str, it: &Spot) -> Option<Spot> {
+    let (dir, _, extra) = root_of(state, label, it.root).ok()?;
+    // Markdown, or a file that was opened on purpose (it stays readable where it goes).
+    if !files::is_md(&it.path) && !extra.contains(&it.path) {
+        return None;
+    }
+    let p = files::safe_resolve(&dir, &it.path)?;
+    let name = p.file_name()?.to_str()?.to_owned();
+    // Its folder's real place, which must still be inside (a link can't lead out of it).
+    let file = files::resolved_inside(&dir, p.parent()?)?.join(&name);
+    let (home, rel, single) = home_for(&state.recents(app), &file)?;
+    let mut wins = state.windows.lock().unwrap();
+    let w = wins.get_mut(label)?;
+    let id = ensure_root(app, w, label, &home, single);
+    let r = w.roots.iter_mut().find(|r| r.id == id)?;
+    if file.exists() && r.add_extra(&rel) {
+        let _ = app.emit_to(label, "folio:tree", serde_json::json!({ "root": id }));
+    }
+    Some(Spot { root: id, path: rel })
+}
+
+/* ------------------------------------------------------------ tabs kept between runs */
+
+/// Where to pick up from: the space you were in last time (a workspace's path, or None), and
+/// whether you had loose files open. Only for a window that opens while no other window shows
+/// anything (Folio starting, or the Dock icon after the last window closed); a second window
+/// starts empty.
+#[derive(serde::Serialize)]
+struct Resume {
+    current: Option<String>,
+    loose: bool,
+}
+
+#[tauri::command]
+fn resume(app: AppHandle, win: WebviewWindow, state: State<AppState>) -> Resume {
+    let alone = state.windows.lock().unwrap().iter().all(|(l, w)| l == win.label() || w.taken.is_empty());
+    if !alone {
+        return Resume { current: None, loose: false };
+    }
+    let r = state.recents(&app);
+    let current = r.current.as_ref().filter(|p| r.is_workspace(p) && p.is_dir()).map(|p| p.display().to_string());
+    Resume { current, loose: !r.loose.tabs.is_empty() }
+}
+
+/// What the page needs to show a space: its workspace's folder (None for the loose files), and
+/// the tabs you had open there last time. Those are handed out once, to a window that shows the
+/// space while no other window has it, and only the files that are still there.
+#[derive(serde::Serialize)]
+struct SpaceOpen {
+    root: Option<u32>,
+    tabs: Vec<Spot>,
+    active: Option<usize>,
+    /// This window got the remembered tabs, so its tabs there are the ones to remember.
+    owner: bool,
+}
+
+#[tauri::command]
+fn space_open(app: AppHandle, win: WebviewWindow, state: State<AppState>, space: Option<String>) -> Res<SpaceOpen> {
+    let label = win.label();
+    let key = match &space {
+        Some(p) => Some(listed_workspace(&app, &state, p)?),
+        None => None,
+    };
+    let (remembered, front) = {
+        let r = state.recents(&app);
+        match &key {
+            Some(p) => r.workspace(p).map(|w| (reopenable(p, &w.tabs), w.active.clone())).unwrap_or_default(),
+            None => {
+                // Loose files whose folder has become a workspace since open there instead.
+                let tabs = r.loose.tabs.iter().filter(|f| r.home_of(f).is_none() && f.is_file()).cloned();
+                (tabs.map(|f| f.display().to_string()).collect(), r.loose.active.as_ref().map(|f| f.display().to_string()))
+            }
+        }
+    };
+    let mut wins = state.windows.lock().unwrap();
+    let elsewhere = wins.iter().any(|(l, w)| l != label && w.taken.contains(&key));
+    let w = wins.entry(label.to_owned()).or_default();
+    let first = w.taken.insert(key.clone()) && !elsewhere;
+    let root = key.as_ref().map(|p| ensure_root(&app, w, label, p, false));
+    let mut out = SpaceOpen { root, tabs: Vec::new(), active: None, owner: first };
+    if !first {
+        return Ok(out);
+    }
+    for t in remembered {
+        let spot = match (&key, root) {
+            (Some(_), Some(id)) => {
+                let r = w.roots.iter_mut().find(|r| r.id == id).unwrap();
+                if r.add_extra(&t) {
+                    // Markdown in a folder the listing leaves out
+                    let _ = app.emit_to(label, "folio:tree", serde_json::json!({ "root": id }));
+                }
+                Spot { root: id, path: t.clone() }
+            }
+            _ => {
+                let Ok(file) = canonical_file(Path::new(&t)) else { continue };
+                let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else { continue };
+                if !files::is_md(name) {
+                    continue;
+                }
+                Spot { root: ensure_root(&app, w, label, dir, true), path: name.to_owned() }
+            }
+        };
+        if front.as_deref() == Some(t.as_str()) {
+            out.active = Some(out.tabs.len());
+        }
+        if !out.tabs.contains(&spot) {
+            out.tabs.push(spot);
         }
     }
-    recents::changed(&app);
+    Ok(out)
+}
+
+/// A workspace's remembered tabs that can be opened again: Markdown files that are still there,
+/// inside it (not through a link that leads out of it).
+fn reopenable(ws: &Path, tabs: &[String]) -> Vec<String> {
+    tabs.iter()
+        .filter(|t| files::is_md(t))
+        .filter_map(|t| {
+            let p = files::safe_resolve(ws, t)?;
+            let real = files::resolved_inside(ws, &p)?;
+            real.is_file().then(|| files::rel_of(ws, &p)).flatten()
+        })
+        .collect()
+}
+
+/// A tab as the page names it, as a full path: a Markdown file inside one of the window's
+/// folders, reached without leaving it through a link, and there now.
+fn tab_file(roots: &[(u32, PathBuf)], s: &Spot) -> Option<PathBuf> {
+    let (_, dir) = roots.iter().find(|(id, _)| *id == s.root)?;
+    if !files::is_md(&s.path) {
+        return None;
+    }
+    let p = files::safe_resolve(dir, &s.path)?;
+    files::resolved_inside(dir, &p)?.is_file().then_some(p)
+}
+
+#[derive(serde::Deserialize)]
+struct SpaceTabs {
+    space: Option<String>,
+    tabs: Vec<Spot>,
+    active: Option<usize>,
+}
+
+/// The page's tabs, to open again next time: for each space this window holds (a workspace's
+/// path, or None for the loose files) its tabs in order and the one in front; and `front`, the
+/// space in front (":loose" for the loose files; None leaves it as it was). Every tab is checked
+/// with `tab_file`, and a workspace's must be inside it.
+#[tauri::command]
+fn remember_tabs(app: AppHandle, win: WebviewWindow, state: State<AppState>, front: Option<String>, spaces: Vec<SpaceTabs>) {
+    let roots: Vec<(u32, PathBuf)> = {
+        let wins = state.windows.lock().unwrap();
+        wins.get(win.label()).map(|w| w.roots.iter().map(|r| (r.id, r.path.clone())).collect()).unwrap_or_default()
+    };
+    let mut r = state.recents(&app);
+    for sp in spaces {
+        let tabs: Vec<PathBuf> = sp.tabs.iter().filter_map(|t| tab_file(&roots, t)).collect();
+        let active = sp.active.and_then(|i| sp.tabs.get(i)).and_then(|t| tab_file(&roots, t));
+        match sp.space.map(PathBuf::from) {
+            Some(ws) if r.is_workspace(&ws) => {
+                let rel = |p: &PathBuf| files::rel_of(&ws, p);
+                r.set_tabs(&ws, tabs.iter().filter_map(rel).collect(), active.as_ref().and_then(rel));
+            }
+            Some(_) => {}
+            None => r.set_loose(tabs, active),
+        }
+    }
+    match front.as_deref() {
+        None => {}
+        Some(":loose") => r.current = None,
+        Some(p) => {
+            if r.is_workspace(Path::new(p)) {
+                r.current = Some(p.into());
+            }
+        }
+    }
+    r.save(&app);
 }
 
 /* ------------------------------------------------------------ file actions */
@@ -693,26 +893,45 @@ pub fn focused_window(app: &AppHandle) -> Option<WebviewWindow> {
         .cloned()
 }
 
-/// The folder of a window that a file or folder opens in: its own folder and nothing above it.
-/// A file is never placed in a larger folder that happens to hold it, so the sidebar shows the
-/// file's folder for context, not a whole tree. (Clicking a file in the sidebar's tree stays in
-/// the folder that tree shows; that never comes through here.)
-fn home_for(roots: &[Root], dir: &Path, name: Option<&str>) -> Option<(u32, Option<String>)> {
-    match name {
-        None => roots.iter().find(|r| !r.single && r.path == dir).map(|r| (r.id, None)),
-        // A folder you opened as a folder comes before one that came with another file.
-        Some(name) => roots.iter().filter(|r| r.path == dir).min_by_key(|r| r.single).map(|r| (r.id, Some(name.to_owned()))),
+/// Where a file opens. The rule: in the workspace that holds it, the deepest one when workspaces
+/// are nested, so a file always comes up in its own workspace's sidebar with the folders above it
+/// opened, never on its own beside it. A file outside every workspace is a loose file: it opens
+/// with its own folder only (`single`), which the sidebar doesn't list. `file` is canonical, as
+/// the workspaces are, and they're matched by whole path components (`/a/b` doesn't hold
+/// `/a/bc/x.md`). Returns (folder, path inside it, single).
+fn home_for(recents: &recents::Recents, file: &Path) -> Option<(PathBuf, String, bool)> {
+    if let Some(ws) = recents.home_of(file) {
+        return Some((ws.to_owned(), files::rel_of(ws, file)?, false));
     }
+    let (dir, name) = (file.parent()?, file.file_name()?.to_str()?);
+    Some((dir.to_owned(), name.to_owned(), true))
 }
 
-/// Open a file or folder as a tab: in the window that already has its folder, else in the
-/// window in front (or `from`), else in a new window.
+/// A file's canonical path: its folder's real path, and its own name (a link to a file keeps its name).
+fn canonical_file(path: &Path) -> Res<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err("Its name isn’t valid text.".into()) };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let dir = dunce::canonicalize(parent).map_err(|e| format!("Its folder can’t be read ({e})."))?;
+    Ok(dir.join(name))
+}
+
+/// How to open something: from which window (`from`), in the tab in front (`here`), or in a new window.
+#[derive(Default)]
+pub struct Open {
+    pub from: Option<String>,
+    pub here: bool,
+    pub new_window: bool,
+}
+
+/// Open a file as a tab, in its workspace (see `home_for`), or a folder as a workspace (added to
+/// the list if it's new). It goes to the window in front if that has its folder, else a window
+/// that has it, else the window in front, else a new window.
 pub fn open_target(app: &AppHandle, path: PathBuf, from: Option<&str>) {
-    open_target_with(app, path, from, None, false, false)
+    open_target_with(app, path, Open { from: from.map(str::to_owned), ..Default::default() })
 }
 
-/// `start`: file to show in a folder. `here`: replace the current tab. `new_window`: always a new window.
-pub fn open_target_with(app: &AppHandle, path: PathBuf, from: Option<&str>, start: Option<String>, here: bool, new_window: bool) {
+pub fn open_target_with(app: &AppHandle, path: PathBuf, how: Open) {
+    let Open { from, here, new_window } = how;
     log::log(app, format!("open {} (from {from:?}, here {here}, new window {new_window})", path.display()));
     let fail = |why: String| {
         log::log(app, format!("  could not open: {why}"));
@@ -723,83 +942,53 @@ pub fn open_target_with(app: &AppHandle, path: PathBuf, from: Option<&str>, star
         Ok(m) => m,
         Err(e) => return fail(format!("It can’t be read ({e}).")),
     };
-    let is_dir = meta.is_dir();
-    let (dir, initial) = if is_dir {
-        match dunce::canonicalize(&path) {
-            Ok(r) => (r, None),
-            Err(e) => return fail(format!("The folder can’t be read ({e}).")),
-        }
-    } else {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|s| s.to_str())) else {
-            return fail("Its name isn’t valid text.".into());
-        };
-        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        match dunce::canonicalize(parent) {
-            Ok(r) => (r, Some(name.to_owned())),
-            Err(e) => return fail(format!("Its folder can’t be read ({e}).")),
-        }
-    };
     let state = app.state::<AppState>();
-    {
+    // Canonical paths: a workspace holds a file however it was reached (a link, `..`).
+    let (home, rel, single, fresh) = if meta.is_dir() {
+        let dir = match dunce::canonicalize(&path) {
+            Ok(d) => d,
+            Err(e) => return fail(format!("The folder can’t be read ({e}).")),
+        };
+        let fresh = state.recents(app).add_workspace(&dir);
+        (dir, None, false, fresh)
+    } else {
+        let file = match canonical_file(&path) {
+            Ok(f) => f,
+            Err(e) => return fail(e),
+        };
         let mut r = state.recents(app);
-        match &initial {
-            Some(name) => r.note_file(&dir.join(name)),
-            None => r.note_project(&dir, None),
-        }
-    }
-
-    let matching = |w: &Win| home_for(&w.roots, &dir, initial.as_deref());
+        let Some((home, rel, single)) = home_for(&r, &file) else { return fail("Its name isn’t valid text.".into()) };
+        r.note_file(&file);
+        (home, Some(rel), single, false)
+    };
+    let matching = |w: &Win| w.roots.iter().any(|r| r.path == home && r.single == single);
 
     let mut wins = state.windows.lock().unwrap();
-    let front = from.map(str::to_owned).or_else(|| focused_window(app).map(|w| w.label().to_owned()));
+    let front = from.or_else(|| focused_window(app).map(|w| w.label().to_owned()));
     // Prefer the window in front; else a window that already has this folder; else the front one.
     let target = if new_window {
         None
     } else {
         front
             .clone()
-            .filter(|l| wins.get(l).is_some_and(|w| matching(w).is_some()))
-            .or_else(|| wins.iter().find(|(_, w)| matching(w).is_some()).map(|(l, _)| l.clone()))
+            .filter(|l| wins.get(l).is_some_and(matching))
+            .or_else(|| wins.iter().find(|(_, w)| matching(w)).map(|(l, _)| l.clone()))
             .or_else(|| front.filter(|l| app.get_webview_window(l).is_some()))
             .or_else(|| app.webview_windows().keys().next().cloned())
     };
     let created = target.is_none();
     let label = target.unwrap_or_else(|| new_label(app));
     let w = wins.entry(label.clone()).or_default();
-    let (root, rel) = match matching(w) {
-        Some((id, rel)) => {
-            let r = w.roots.iter_mut().find(|r| r.id == id).unwrap();
-            if let Some(rel) = &rel {
-                if !r.files.contains(rel) {
-                    r.files.push(rel.clone());
-                    r.files.sort();
-                    let _ = app.emit_to(label.as_str(), "folio:tree", serde_json::json!({ "root": id }));
-                }
-            }
-            (id, rel)
+    let root = ensure_root(app, w, &label, &home, single);
+    if let Some(rel) = &rel {
+        // Opened on purpose, so it's listed and readable even where the listing leaves it out.
+        if w.roots.iter_mut().find(|r| r.id == root).is_some_and(|r| r.add_extra(rel)) {
+            let _ = app.emit_to(label.as_str(), "folio:tree", serde_json::json!({ "root": root }));
         }
-        None => {
-            let id = state.next_root.fetch_add(1, Ordering::Relaxed) + 1;
-            let single = !is_dir;
-            let watcher = watch::start(app.clone(), label.clone(), id, dir.clone(), single);
-            let mut r = Root { id, path: dir.clone(), single, initial: initial.clone(), files: Vec::new(), folders: Vec::new(), open: Vec::new(), watcher };
-            r.relist();
-            if let Some(base) = history::base(app) {
-                history::take_all(base, dir.clone(), r.files.clone());
-            }
-            w.roots.push(r);
-            log::log(app, format!("  new folder {id} in window {label}"));
-            (id, initial.clone())
-        }
-    };
-    // A folder opens on the file you had open there last time.
-    let rel = rel.or(start).or_else(|| {
-        let last = state.recents(app).last_in(&dir)?;
-        w.roots.iter().find(|r| r.id == root).filter(|r| r.files.contains(&last)).map(|_| last)
-    });
-    w.pending.push(Pending { root, path: rel.clone(), here });
+    }
+    w.pending.push(Pending { root, path: rel.clone(), here, fresh });
     drop(wins);
-    log::log(app, format!("  tab in window {label}: {rel:?} (folder {root})"));
+    log::log(app, format!("  in window {label}: {rel:?} (folder {root}, single {single})"));
     recents::changed(app);
 
     if created {
@@ -815,16 +1004,15 @@ pub fn open_target_with(app: &AppHandle, path: PathBuf, from: Option<&str>, star
     }
 }
 
-/// On a Mac, one panel takes Markdown files or folders, whichever button or menu item opened it.
-/// Elsewhere, `folder` picks the folder or the file dialog.
+/// The Open dialog. `folder`: for adding workspaces, so it takes folders only. On a Mac, Open…
+/// takes Markdown files or folders in one panel.
 pub fn show_open_dialog(app: &AppHandle, folder: bool, from: Option<String>) {
     #[cfg(target_os = "macos")]
     {
-        let _ = folder;
         let parent = from.as_deref().and_then(|l| app.get_webview_window(l)).and_then(|w| w.ns_window().ok()).map(|p| p as usize);
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || {
-            open_panel::show(parent.map(|p| p as *mut std::ffi::c_void), files::MD_EXT, move |paths| {
+            open_panel::show(parent.map(|p| p as *mut std::ffi::c_void), !folder, files::MD_EXT, move |paths| {
                 // Open them off the dialog's callback, as the dialog plugin does.
                 std::thread::spawn(move || {
                     for p in paths {
@@ -926,9 +1114,10 @@ fn main() {
             tauri::async_runtime::spawn_blocking(move || responder.respond(serve_asset(&app, &label, &path)));
         })
         .invoke_handler(tauri::generate_handler![
-            roots, take_pending, close_root, list_tree, set_open_dirs, read_file, write_file, create_file, pick, open_paths,
+            roots, take_pending, close_root, list_tree, read_file, write_file, create_file, pick, open_paths,
             open_local, open_url, print_page, ask, save_copy, doc_state, close_window,
             recents, recent_open, recent_forget, recent_pin, note_open,
+            workspace_remove, workspace_move, workspace_window, workspace_reveal, promote, place, resume, space_open, remember_tabs,
             trash_file, reveal, context_menu, new_file, history_list, history_read, history_deleted, history_restore,
             search_files
         ])
@@ -1011,61 +1200,96 @@ mod tests {
     }
 
     fn root(path: &Path, single: bool) -> Root {
-        let mut r = Root { id: 1, path: path.to_owned(), single, initial: None, files: Vec::new(), folders: Vec::new(), open: Vec::new(), watcher: None };
+        let mut r = Root { id: 1, path: path.to_owned(), single, extra: Vec::new(), files: Vec::new(), _watcher: None };
         r.relist();
         r
     }
 
+    fn workspaces(list: &[&Path]) -> recents::Recents {
+        let mut r = recents::Recents::default();
+        for p in list {
+            r.add_workspace(p);
+        }
+        r
+    }
+
+    /// The rule used to be the opposite: a file opened in its own folder, never a larger one above
+    /// it. Now a file opens in the workspace that holds it, the deepest one if they're nested, and
+    /// only a file outside every workspace opens on its own (a loose file).
     #[test]
-    fn a_file_opens_in_its_own_folder_never_one_above_it() {
+    fn a_file_opens_in_the_deepest_workspace_that_holds_it() {
         let dir = tmp("home");
-        fs::create_dir_all(dir.join("sub")).unwrap();
-        let at = |id, path: &Path, single| Root { id, ..root(path, single) };
-        // The whole folder is open, and so is another file's folder beside it.
-        let roots = [at(1, &dir, false), at(2, &dir.join("other"), true)];
-        assert_eq!(home_for(&roots, &dir.join("sub"), Some("a.md")), None, "inside the open folder, but not in it");
-        assert_eq!(home_for(&roots, &dir, Some("a.md")), Some((1, Some("a.md".into()))));
-        assert_eq!(home_for(&roots, &dir.join("other"), Some("b.md")), Some((2, Some("b.md".into()))));
-        assert_eq!(home_for(&roots, &dir, None), Some((1, None)));
-        assert_eq!(home_for(&roots, &dir.join("other"), None), None, "opening a folder doesn't reuse a lone file's");
-        // A folder opened as a folder wins over the same folder that came with a file.
-        let both = [at(3, &dir, true), at(4, &dir, false)];
-        assert_eq!(home_for(&both, &dir, Some("a.md")).map(|m| m.0), Some(4));
+        let (ws, inner) = (dir.join("ws"), dir.join("ws/sub/inner"));
+        fs::create_dir_all(&inner).unwrap();
+        fs::create_dir_all(dir.join("ws/subway")).unwrap();
+        fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let r = workspaces(&[&ws, &inner]);
+        let home = |f: &Path| home_for(&r, f).map(|(d, rel, single)| (d.strip_prefix(&dir).unwrap().display().to_string(), rel, single));
+        assert_eq!(home(&ws.join("sub/a.md")), Some(("ws".into(), "sub/a.md".into(), false)), "inside the workspace, not its own folder");
+        assert_eq!(home(&ws.join("a.md")), Some(("ws".into(), "a.md".into(), false)));
+        assert_eq!(home(&inner.join("deep/b.md")), Some(("ws/sub/inner".into(), "deep/b.md".into(), false)), "the deepest one");
+        assert_eq!(home(&dir.join("ws/subway/c.md")), Some(("ws".into(), "subway/c.md".into(), false)));
+        assert_eq!(home(&dir.join("elsewhere/d.md")), Some(("elsewhere".into(), "d.md".into(), true)), "outside every workspace: loose");
+        // Matched on canonical paths: through a link to the workspace, the file is still in it.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ws, dir.join("alias")).unwrap();
+            fs::write(ws.join("e.md"), "x").unwrap();
+            let file = canonical_file(&dir.join("alias/e.md")).unwrap();
+            assert_eq!(home(&file), Some(("ws".into(), "e.md".into(), false)));
+            assert_eq!(home(&dir.join("alias/e.md")), Some(("alias".into(), "e.md".into(), true)), "why paths are made canonical first");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_lone_files_folder_lists_subfolders_only_once_opened() {
-        let dir = tmp("lone");
-        fs::create_dir_all(dir.join("sub/deep")).unwrap();
-        fs::create_dir_all(dir.join(".git")).unwrap();
-        for f in ["a.md", "sub/b.md", "sub/deep/c.md", ".git/d.md"] {
+    fn files_the_listing_leaves_out_still_open_and_read() {
+        let dir = tmp("extra");
+        let deep = (0..12).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+        for d in [".github", "node_modules/pkg", deep.as_str()] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let wanted = [".github/notes.md".to_owned(), "node_modules/pkg/README.md".into(), format!("{deep}/x.md"), "notes.txt".into()];
+        for f in &wanted {
             fs::write(dir.join(f), "x").unwrap();
         }
-        let mut r = root(&dir, true);
-        assert_eq!((r.files.clone(), r.folders.clone()), (vec!["a.md".to_owned()], vec!["sub".to_owned()]));
+        let mut r = root(&dir, false);
+        for f in &wanted {
+            assert!(!r.files.contains(f), "{f} isn't listed");
+            assert!(r.add_extra(f), "{f}");
+            assert!(files::read(&r.path, f, &r.extra).is_ok(), "{f} can be read once opened");
+        }
+        assert!(!r.add_extra(".github/notes.md"), "once is enough");
+        assert!(!r.relist(), "and they stay listed");
+        assert!(wanted.iter().all(|f| r.files.contains(f)));
+        assert!(files::read(&r.path, "notes.txt", &[]).is_err(), "not Markdown: only when opened on purpose");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        r.set_open(&["sub".into(), "sub".into(), "../..".into(), ".git".into(), "nope".into()]);
-        assert_eq!(r.open, ["sub"]);
-        assert_eq!(r.files, ["a.md", "sub/b.md"]);
-        assert_eq!(r.folders, ["sub", "sub/deep"]);
-
-        r.set_open(&["sub".into(), "sub/deep".into()]);
-        assert_eq!(r.files, ["a.md", "sub/b.md", "sub/deep/c.md"]);
-
-        // A folder deleted behind our back closes; the rest stays.
-        fs::remove_dir_all(dir.join("sub/deep")).unwrap();
-        assert!(r.relist());
-        assert_eq!(r.open, ["sub"]);
-        assert_eq!(r.files, ["a.md", "sub/b.md"]);
-        assert!(!r.relist(), "nothing changed since");
-
-        r.set_open(&[]);
-        assert_eq!((r.files.clone(), r.folders.clone()), (vec!["a.md".to_owned()], vec!["sub".to_owned()]));
-
-        // A project lists everything itself, and has no folders to open one by one.
-        let mut p = root(&dir, false);
-        p.set_open(&["sub".into()]);
-        assert!(p.open.is_empty() && p.folders.is_empty());
-        assert_eq!(p.files, ["a.md", "sub/b.md"]);
+    #[test]
+    fn remembered_tabs_are_checked_like_files_the_page_reads() {
+        let dir = tmp("tabs");
+        let (ws, out) = (dir.join("ws"), dir.join("outside"));
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        for f in ["ws/a.md", "ws/sub/b.md", "ws/c.txt", "outside/secret.md"] {
+            fs::write(dir.join(f), "x").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(out.join("secret.md"), ws.join("leak.md")).unwrap();
+            std::os::unix::fs::symlink(&out, ws.join("door")).unwrap();
+        }
+        let tabs: Vec<String> = ["a.md", "sub/b.md", "gone.md", "c.txt", "../outside/secret.md", "leak.md", "door/secret.md", "sub/../a.md"].map(String::from).to_vec();
+        let back = reopenable(&ws, &tabs);
+        assert_eq!(back, ["a.md", "sub/b.md", "a.md"], "gone, not Markdown, outside or through a link out: left out");
+        let roots = [(7, ws.clone())];
+        let spot = |path: &str| Spot { root: 7, path: path.into() };
+        assert_eq!(tab_file(&roots, &spot("sub/b.md")), Some(ws.join("sub/b.md")));
+        for bad in ["gone.md", "c.txt", "../outside/secret.md", "leak.md", "door/secret.md"] {
+            assert_eq!(tab_file(&roots, &spot(bad)), None, "{bad}");
+        }
+        assert_eq!(tab_file(&roots, &Spot { root: 8, path: "a.md".into() }), None, "a folder this window doesn't have");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

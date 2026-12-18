@@ -300,7 +300,7 @@ pub fn take(store: &Store, root: &Path, rel: &str, own: bool) -> bool {
     if !files::is_md(rel) || files::skipped(rel) || files::is_temp(rel) {
         return false;
     }
-    match files::read(root, rel, None) {
+    match files::read(root, rel, &[]) {
         Ok((data, _)) => store.record(rel, &data, now_ms(), own, &LIMITS).unwrap_or(false),
         Err(_) => {
             // Gone, not just unreadable or a link that leaves the folder.
@@ -310,8 +310,7 @@ pub fn take(store: &Store, root: &Path, rel: &str, own: bool) -> bool {
     }
 }
 
-/// Copy these files of a folder that has just opened (or of subfolders just opened in it), then
-/// prune. Runs in the background.
+/// Copy these files of a folder that has just opened, then prune. Runs in the background.
 pub fn take_all(base: PathBuf, root: PathBuf, rels: Vec<String>) {
     std::thread::spawn(move || {
         let store = Store::for_folder(&base, &root);

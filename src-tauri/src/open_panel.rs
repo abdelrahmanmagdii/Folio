@@ -1,6 +1,6 @@
 // The Mac Open dialog. Unlike the dialog plugin's file and folder pickers, it lets you choose
 // Markdown files *or* folders in one panel, the way Office's Open (and VS Code's) work, so no
-// open button ever shows your notes greyed out.
+// open button ever shows your notes greyed out. Adding a workspace shows it for folders only.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -13,13 +13,13 @@ use objc2_foundation::{NSArray, NSString};
 
 /// Show the panel and call `done` with what was chosen (nothing if cancelled).
 /// `parent` is the window's NSWindow pointer: the panel slides down from that window as a sheet.
-/// Must run on the main thread.
+/// `files`: Markdown files can be chosen too, not only folders. Must run on the main thread.
 #[allow(unused_unsafe)]
-pub fn show(parent: Option<*mut std::ffi::c_void>, extensions: &[&str], done: impl FnOnce(Vec<PathBuf>) + 'static) {
+pub fn show(parent: Option<*mut std::ffi::c_void>, files: bool, extensions: &[&str], done: impl FnOnce(Vec<PathBuf>) + 'static) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let panel = unsafe { NSOpenPanel::openPanel(mtm) };
     unsafe {
-        panel.setCanChooseFiles(true);
+        panel.setCanChooseFiles(files);
         panel.setCanChooseDirectories(true);
         panel.setAllowsMultipleSelection(true);
         let types: Vec<_> = extensions.iter().map(|e| NSString::from_str(e)).collect();

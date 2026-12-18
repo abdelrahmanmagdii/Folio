@@ -61,8 +61,10 @@ fn join(rel: &str, name: &str) -> String {
 }
 
 /// Markdown files under `root`, as sorted `/`-separated relative paths.
-/// For a single opened file only its sibling files are listed (no crawling the whole folder).
-pub fn list_markdown(root: &Path, single: bool, initial: Option<&str>) -> Vec<String> {
+/// For a file opened on its own (`single`) only its folder's own files are listed (no crawling
+/// the whole folder). `extra`: files opened on purpose that the listing would leave out (one in
+/// a hidden or skipped folder, too deep, or not Markdown); they're listed too.
+pub fn list_markdown(root: &Path, single: bool, extra: &[String]) -> Vec<String> {
     fn walk(dir: &Path, root: &Path, rel: &str, depth: u32, max: u32, out: &mut Vec<String>) {
         if out.len() >= MAX_FILES {
             return;
@@ -78,52 +80,13 @@ pub fn list_markdown(root: &Path, single: bool, initial: Option<&str>) -> Vec<St
     let mut out = Vec::new();
     walk(root, root, "", 0, if single { 0 } else { 10 }, &mut out);
     out.truncate(MAX_FILES);
-    if let Some(i) = initial {
-        if !out.iter().any(|f| f == i) {
-            out.push(i.to_owned()); // e.g. README.txt opened on purpose
+    for e in extra {
+        if !out.contains(e) {
+            out.push(e.clone()); // e.g. README.txt, or .github/notes.md, opened on purpose
         }
     }
     out.sort();
     out
-}
-
-/// The most subfolders of a lone file's folder the sidebar can have open at once.
-pub const MAX_OPEN_DIRS: usize = 200;
-
-/// A subfolder the sidebar may open: a real folder inside `root` (not hidden, not skipped,
-/// not reached through a link). Returns its normalized relative path.
-pub fn open_dir(root: &Path, rel: &str) -> Option<String> {
-    let p = safe_resolve(root, rel).filter(|p| p != root)?;
-    let rel = rel_of(root, &p)?;
-    if rel.split('/').count() > 10 || rel.split('/').any(|s| s.starts_with('.') || SKIP_DIRS.contains(&s)) {
-        return None;
-    }
-    (resolved_inside(root, &p)? == p && p.is_dir()).then_some(rel)
-}
-
-/// For a file opened on its own: the Markdown files and subfolders of its folder and of the
-/// subfolders opened in the sidebar (`open`, already checked by `open_dir`). A folder isn't
-/// read until it's opened. Returns (files, folders) as sorted relative paths.
-pub fn list_open(root: &Path, open: &[String], initial: Option<&str>) -> (Vec<String>, Vec<String>) {
-    let (mut files, mut folders) = (Vec::new(), Vec::new());
-    for rel in std::iter::once("").chain(open.iter().map(String::as_str)) {
-        if files.len() >= MAX_FILES {
-            break;
-        }
-        let (f, d) = scan(&root.join(rel), root);
-        files.extend(f.iter().map(|n| join(rel, n)));
-        folders.extend(d.iter().map(|n| join(rel, n)));
-    }
-    files.truncate(MAX_FILES);
-    folders.truncate(MAX_FILES);
-    if let Some(i) = initial {
-        if !files.iter().any(|f| f == i) {
-            files.push(i.to_owned());
-        }
-    }
-    files.sort();
-    folders.sort();
-    (files, folders)
 }
 
 /// Turn a `/`-separated relative path from the page into a path inside `root`, or refuse.
@@ -194,9 +157,10 @@ pub fn mtime_ms(meta: &fs::Metadata) -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn read(root: &Path, rel: &str, initial: Option<&str>) -> Result<(Vec<u8>, f64), String> {
+/// Read a Markdown file inside `root`, or a file in `extra` (opened on purpose, see `list_markdown`).
+pub fn read(root: &Path, rel: &str, extra: &[String]) -> Result<(Vec<u8>, f64), String> {
     let p = safe_resolve(root, rel).ok_or("not-found")?;
-    if !is_md(rel) && initial != Some(rel) {
+    if !is_md(rel) && !extra.iter().any(|e| e == rel) {
         return Err("not-found".into());
     }
     // Serve the real file: links that leave the folder (or dangle) don't resolve.
@@ -461,35 +425,39 @@ mod tests {
         assert!(create(&root, true, "sub/x.md", b"x").is_err());
         // The link leaving the folder is not listed; the one staying inside is.
         #[cfg(unix)]
-        assert_eq!(list_markdown(&root, false, None), vec!["a.md", "alias.md", "notes/new.md"]);
+        assert_eq!(list_markdown(&root, false, &[]), vec!["a.md", "alias.md", "notes/new.md"]);
         #[cfg(not(unix))]
-        assert_eq!(list_markdown(&root, false, None), vec!["a.md", "notes/new.md"]);
+        assert_eq!(list_markdown(&root, false, &[]), vec!["a.md", "notes/new.md"]);
         #[cfg(unix)]
-        assert_eq!(list_markdown(&root, true, None), vec!["a.md", "alias.md"]);
+        assert_eq!(list_markdown(&root, true, &[]), vec!["a.md", "alias.md"]);
         #[cfg(not(unix))]
-        assert_eq!(list_markdown(&root, true, None), vec!["a.md"]);
+        assert_eq!(list_markdown(&root, true, &[]), vec!["a.md"]);
 
-        // A file opened on its own: its folder, plus the subfolders opened in the sidebar.
-        fs::create_dir_all(root.join("notes/deep")).unwrap();
+        // Files the listing leaves out (hidden and skipped folders, too deep, not Markdown) are
+        // listed and read once opened on purpose. Markdown is readable anyway.
         fs::create_dir_all(root.join(".hidden")).unwrap();
-        fs::create_dir_all(root.join("node_modules")).unwrap();
-        fs::write(root.join("notes/deep/z.md"), "z").unwrap();
-        let (files, folders) = list_open(&root, &[], Some("a.md"));
-        assert!(files.iter().all(|f| !f.contains('/')) && files.contains(&"a.md".to_owned()));
-        assert_eq!(folders, vec!["notes"], "links to folders, hidden and skipped folders are left out");
-        let (files, folders) = list_open(&root, &["notes".to_owned()], None);
-        assert!(files.contains(&"notes/new.md".to_owned()) && !files.contains(&"notes/deep/z.md".to_owned()));
-        assert_eq!(folders, vec!["notes", "notes/deep"]);
-        assert_eq!(open_dir(&root, "notes/./deep/").as_deref(), Some("notes/deep"));
-        for bad in ["", ".", "..", "../x", "missing", ".hidden", "node_modules", "a.md", "escape", "notes/../.."] {
-            assert!(open_dir(&root, bad).is_none(), "{bad}");
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        let deep = format!("{}/z.md", (0..12).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/"));
+        fs::create_dir_all(root.join(&deep).parent().unwrap()).unwrap();
+        for f in [".hidden/h.md", "node_modules/pkg/README.md", deep.as_str(), "notes.txt"] {
+            fs::write(root.join(f), "x").unwrap();
         }
+        let listed = list_markdown(&root, false, &[]);
+        assert!(listed.iter().all(|f| !f.starts_with(".hidden") && !f.starts_with("node_modules") && *f != deep), "{listed:?}");
+        let extra: Vec<String> = [".hidden/h.md", "node_modules/pkg/README.md", deep.as_str(), "notes.txt"].map(String::from).to_vec();
+        let listed = list_markdown(&root, false, &extra);
+        assert!(extra.iter().all(|e| listed.contains(e)));
+        for f in [".hidden/h.md", "node_modules/pkg/README.md", deep.as_str()] {
+            assert!(read(&root, f, &[]).is_ok(), "{f}");
+        }
+        assert!(read(&root, "notes.txt", &[]).is_err());
+        assert!(read(&root, "notes.txt", &extra).is_ok());
 
         // Reading: Markdown (or the file opened on purpose) only.
-        assert!(read(&root, "a.md", None).is_ok());
+        assert!(read(&root, "a.md", &[]).is_ok());
         fs::write(root.join("secret.txt"), "x").unwrap();
-        assert!(read(&root, "secret.txt", None).is_err());
-        assert!(read(&root, "secret.txt", Some("secret.txt")).is_ok());
+        assert!(read(&root, "secret.txt", &[]).is_err());
+        assert!(read(&root, "secret.txt", &["secret.txt".into()]).is_ok());
         #[cfg(unix)]
         {
             // Links: only ones resolving to a file inside the folder count.
@@ -497,8 +465,8 @@ mod tests {
             assert!(resolved_inside(&root, &root.join("alias.md")).is_some());
             assert!(resolved_inside(&root, &root.join("link.md")).is_none());
             assert!(resolved_inside(&root, &root.join("missing.md")).is_none());
-            assert!(read(&root, "alias.md", None).is_ok());
-            assert!(read(&root, "link.md", None).is_err());
+            assert!(read(&root, "alias.md", &[]).is_ok());
+            assert!(read(&root, "link.md", &[]).is_err());
             // Saving through an in-root Markdown link writes the real file and keeps the link.
             assert!(matches!(write(&root, "alias.md", b"via link", None, true), Ok(Saved::Done { .. })));
             assert_eq!(fs::read(root.join("a.md")).unwrap(), b"via link");

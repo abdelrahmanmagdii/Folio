@@ -11,7 +11,7 @@
 </head>
 <body>
   <div class="shell">
-    <aside class="sidebar" id="sidebar" aria-label="Files">
+    <aside class="sidebar" id="sidebar" aria-label="Sidebar">
       <div class="sidebar-head">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true"></span>
@@ -21,21 +21,25 @@
           <button class="icon-btn" id="sidebarClose" title="Hide sidebar (⌘\)" aria-label="Hide sidebar"></button>
         </div>
       </div>
+      <section class="spaces" id="spaces" aria-labelledby="spacesLabel" hidden>
+        <div class="spaces-head">
+          <span class="side-label" id="spacesLabel">Workspaces</span>
+          <button class="icon-btn" id="addSpaceBtn" aria-label="Add a workspace"></button>
+        </div>
+        <ul class="space-list" id="spaceList"></ul>
+      </section>
+      <section class="changed-box" id="changedBox" aria-label="Changed files" hidden></section>
       <div class="side-search">
-        <button class="search-trigger" id="quickOpenBtn">
-          <span class="search-icon" aria-hidden="true"></span>
-          <span>Find a file</span>
-          <kbd>⌘P</kbd>
-        </button>
+        <label class="filter">
+          <span class="filter-icon" aria-hidden="true"></span>
+          <input type="search" id="filterInput" placeholder="Filter files…" aria-label="Filter files" aria-controls="tree" spellcheck="false" autocomplete="off">
+          <button type="button" class="filter-clear" id="filterClear" aria-label="Clear the filter" title="Clear (Esc)" hidden></button>
+        </label>
+        <button class="icon-btn" id="quickOpenBtn" aria-label="Find a file"></button>
         <button class="icon-btn" id="newFileBtn" title="New file" aria-label="New file" hidden></button>
         <button class="icon-btn" id="openBtn" title="Open file" aria-label="Open file" hidden></button>
       </div>
-      <section class="changed-box" id="changedBox" aria-label="Changed files" hidden></section>
-      <nav class="tree" id="tree"></nav>
-      <div class="side-switch" id="sideSwitch" hidden>
-        <div class="switch-menu" id="switchMenu" role="menu" aria-label="Recent locations" hidden></div>
-        <button class="switch-btn" id="switchBtn" aria-haspopup="menu" aria-expanded="false"></button>
-      </div>
+      <nav class="tree" id="tree" aria-label="Files"></nav>
     </aside>
     <div class="scrim" id="scrim"></div>
 

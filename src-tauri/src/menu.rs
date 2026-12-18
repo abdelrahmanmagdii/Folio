@@ -25,7 +25,7 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         item("new_file", "New File in This Folder", Some("CmdOrCtrl+Alt+N"))?,
         item("new_window", "New Window", Some("CmdOrCtrl+Shift+N"))?,
         item("open", "Open…", Some("CmdOrCtrl+O"))?,
-        item("open_folder", "Open Folder…", Some("CmdOrCtrl+Shift+O"))?,
+        item("open_folder", "Add Workspace…", Some("CmdOrCtrl+Shift+O"))?,
         item("find_file", "Go to File…", Some("CmdOrCtrl+P"))?,
         item("save", "Save", Some("CmdOrCtrl+S"))?,
         item("print", "Print…", None)?,
@@ -64,9 +64,10 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         "View",
         true,
         &[
-            &item("read", "Read", Some("CmdOrCtrl+1"))?,
-            &item("split", "Edit with Preview", Some("CmdOrCtrl+2"))?,
-            &item("write", "Edit", Some("CmdOrCtrl+3"))?,
+            // ⌘1 to ⌘9 switch workspaces (handled by the page), so the views take ⌥⌘1 to ⌥⌘3.
+            &item("read", "Read", Some("CmdOrCtrl+Alt+1"))?,
+            &item("split", "Edit with Preview", Some("CmdOrCtrl+Alt+2"))?,
+            &item("write", "Edit", Some("CmdOrCtrl+Alt+3"))?,
             &item("toggle_edit", "Switch Reading and Editing", Some("CmdOrCtrl+Shift+E"))?,
             &item("follow", "Follow Changes", Some("CmdOrCtrl+Shift+L"))?,
             &sep()?,

@@ -16,6 +16,7 @@
   const ICON = {
     sidebar: svg('<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/>'),
     search: svg('<circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/>'),
+    filter: svg('<path d="M4 6.5h16M7 12h10M10 17.5h4"/>'),
     copy: svg('<rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7A2.5 2.5 0 0 0 6.5 16H8"/>'),
     check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
     print: svg('<path d="M7 9V4h10v5"/><rect x="3.5" y="9" width="17" height="8" rx="2"/><path d="M7 14h10v6H7z"/>'),
@@ -27,6 +28,7 @@
     pin: svg('<path d="M9 4h6l-1 6 3 3v1.5H7V13l3-3z"/><path d="M12 14.5V20"/>'),
     x: svg('<path d="m7 7 10 10M17 7 7 17"/>'),
     folder: svg('<path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h3.5l2 2.5H18a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17z"/>'),
+    folderPlus: svg('<path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h3.5l2 2.5H18a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17z"/><path d="M12 10.5v6M9 13.5h6"/>'),
     open: svg('<path d="M3.5 17V7.5A2.5 2.5 0 0 1 6 5h3.5l2 2.5H16a2.5 2.5 0 0 1 2.5 2.5v.5"/><path d="M3.5 17 6 11.6A2 2 0 0 1 7.8 10.5h12a1.2 1.2 0 0 1 1.1 1.7L18.6 18a2.5 2.5 0 0 1-2.3 1.5H6A2.5 2.5 0 0 1 3.5 17z"/>'),
     download: svg('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>'),
     alert: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16h.01"/>'),
@@ -138,22 +140,20 @@
   //   app    — the Folio desktop app: the window's folder, through the app's own commands
   let source = null;
 
-  // The desktop app (Tauri). Each window has one folder open; the app only lets it touch that folder.
+  // The desktop app (Tauri). A window's folders are its workspaces and the folders of its loose
+  // files; the app only lets it touch those.
   const TAURI = window.__TAURI__ || null;
   const invoke = (cmd, args) => TAURI.core.invoke(cmd, args).catch((e) => { throw new Error(String(e)); });
 
-  // One source per folder open in the window (a window's tabs can come from several folders).
+  // One source per folder open in the window: a workspace, or the folder of a loose file
+  // (`info.single`, which lists only that folder's own files).
   async function connectApp(info) {
     const root = info.id;
     const src = {
       kind: 'app', name: info.name, info, rootId: root,
       files: [],
-      folders: [],          // a file opened on its own: the subfolders shown beside it
-      listed: new Set(),    // …and the open ones the app has read
       dirs: savedTreeDirs(info.root), // folders open in the sidebar's tree
-      sentDirs: '',
-      setTree(t) { this.files = t.files; this.folders = t.folders; this.listed = new Set(t.open); this.sentDirs = t.open.join('\n'); },
-      async refresh() { this.setTree(await invoke('list_tree', { root })); },
+      async refresh() { this.files = (await invoke('list_tree', { root })).files; },
       async read(p) {
         const buf = await invoke('read_file', { root, path: p });
         // The first 8 bytes are the file's modification time (ms, float64 little-endian).
@@ -176,7 +176,6 @@
     };
     await src.refresh();
     trackListing(src);
-    await syncDirs(src);
     return src;
   }
 
@@ -445,7 +444,7 @@
     if (source.kind === 'app') {
       const t = activeTab();
       if (t) { t.root = source.rootId; t.path = path; renderTabs(); }
-      if (changedFile) invoke('note_open', { root: source.rootId, path }).catch(() => {});
+      if (changedFile) { invoke('note_open', { root: source.rootId, path }).catch(() => {}); rememberTabs(); }
     }
     updateSaveStatus();
     if (keepScroll && !changedFile) previewScroller().scrollTo({ top: prevScroll, behavior: 'instant' });
@@ -608,8 +607,10 @@
         const target = joinPath(pathPart.startsWith('/') ? '' : base, rel);
         if (MD_RE.test(target) || source?.files.includes(target)) {
           a.addEventListener('click', (e) => {
-            if (e.metaKey || e.ctrlKey) { if (TAURI) { e.preventDefault(); openTab(source.rootId, target); } return; }
-            e.preventDefault(); openFile(target, { hash: frag ? decodeURIComponent(frag) : null });
+            const hash = frag ? decodeURIComponent(frag) : null;
+            if (TAURI) { e.preventDefault(); followLink(target, hash, e.metaKey || e.ctrlKey); return; }
+            if (e.metaKey || e.ctrlKey) return;
+            e.preventDefault(); openFile(target, { hash });
           });
         } else if (source?.kind === 'server') {
           a.href = source.asset(target); a.target = '_blank';
@@ -1467,9 +1468,9 @@
   let reported = '';
   function reportDocState() {
     if (!TAURI) return;
-    const title = state.path ? basename(state.path) : 'Folio';
+    const title = state.path ? basename(state.path) : space ? spaceName(space) : 'Folio';
     const dirty = !!state.dirty || tabs.some((t) => t.id !== activeId && t.dirty);
-    const root = source?.rootId ?? null;
+    const root = source?.rootId ?? spaceSrc()?.rootId ?? null; // where New File puts a file
     const key = [title, dirty, root].join('\n');
     if (key === reported) return;
     reported = key;
@@ -1737,7 +1738,7 @@
   // Folders open in the tree. Browser version: one set, kept for this visit.
   const openDirs = new Set((() => { try { return JSON.parse(sessionStorage.getItem('folio.dirs') || '[]'); } catch { return []; } })());
   const saveDirs = () => { try { sessionStorage.setItem('folio.dirs', JSON.stringify([...openDirs])); } catch {} };
-  // Desktop app: one set per folder (`source.dirs`), remembered between visits.
+  // Desktop app: one set per workspace (`src.dirs`), remembered between visits.
   const TREE_KEY = 'folio.treeDirs', TREE_ROOTS = 40;
   function savedTreeDirs(rootPath) {
     try { return new Set(JSON.parse(localStorage.getItem(TREE_KEY) || '{}')[rootPath] || []); } catch { return new Set(); }
@@ -1754,78 +1755,115 @@
   }
   const dirsAbove = (path) => path.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
 
-  // A file opened on its own shows its folder, and a subfolder is only read once you open it.
-  // Tell the app which ones are open so it lists and watches them (plus the folders of open
-  // tabs, so their documents keep reloading after you close the folder here).
-  async function syncDirs(src) {
-    if (!src?.info.single) return;
-    const want = new Set(src.dirs);
-    for (const t of tabs) {
-      const p = t.root !== src.rootId ? null : t.id === activeId ? state.path : t.path;
-      if (p) for (const d of dirsAbove(p)) want.add(d);
-    }
-    const dirs = [...want].sort();
-    const key = dirs.join('\n');
-    if (key === src.sentDirs) return;
-    src.sentDirs = key;
-    try {
-      src.setTree(await invoke('set_open_dirs', { root: src.rootId, dirs }));
-      src.sentDirs = key;
-    } catch { src.sentDirs = null; return; }
-    // Folders that are gone (or can't be opened) close again.
-    let dropped = false;
-    for (const d of dirs) if (!src.listed.has(d) && src.dirs.delete(d)) dropped = true;
-    if (dropped) saveTreeDirs(src);
-    if (src === source) renderTree();
-  }
-
-  const dirIsOpen = (d) => (TAURI ? !!source?.dirs.has(d) : openDirs.has(d));
-  function setDirOpen(d, open) {
-    if (!TAURI) { open ? openDirs.add(d) : openDirs.delete(d); saveDirs(); renderTree(); return; }
-    const src = source;
-    if (!src) return;
-    open ? src.dirs.add(d) : src.dirs.delete(d);
-    saveTreeDirs(src);
+  // The folder the tree shows: the workspace in front (app), or the server's folder (browser).
+  const treeSrc = () => (TAURI ? spaceSrc() : source);
+  const dirIsOpen = (d) => (TAURI ? !!treeSrc()?.dirs.has(d) : openDirs.has(d));
+  // Open or close folders: one row, or a chain of folders shown as one row.
+  function setDirOpen(dirs, open) {
+    const src = treeSrc(), set = TAURI ? src?.dirs : openDirs;
+    if (!set) return;
+    for (const d of dirs) open ? set.add(d) : set.delete(d);
+    if (TAURI) saveTreeDirs(src); else saveDirs();
     renderTree();
-    syncDirs(src);
   }
 
-  // `folders` adds folders that have no files listed (yet): the subfolders next to a file opened on its own.
-  function buildTree(paths, folders = []) {
+  function buildTree(paths) {
     const root = { dirs: new Map(), files: [] };
-    const dir = (parts) => {
+    for (const p of paths) {
       let node = root, acc = '';
-      for (const d of parts) {
+      for (const d of p.split('/').slice(0, -1)) {
         acc = acc ? acc + '/' + d : d;
         if (!node.dirs.has(d)) node.dirs.set(d, { path: acc, dirs: new Map(), files: [] });
         node = node.dirs.get(d);
       }
-      return node;
-    };
-    for (const f of folders) dir(f.split('/'));
-    for (const p of paths) dir(p.split('/').slice(0, -1)).files.push(p);
+      node.files.push(p);
+    }
     return root;
   }
-  // A folder tree of Markdown paths. `listed` (a file opened on its own) says which open folders
-  // the app has read so far; an open folder that isn't in it yet is still on its way.
-  function treeHtml(paths, isOpen, folders = [], listed = null) {
+  // A folder tree of Markdown paths. Folders come only from the files in them, so a folder with
+  // no Markdown never shows. A chain of folders that each hold only one folder shows as one row
+  // (`a / b / c`) that opens and closes as one. `lit` marks what the filter matched in a name.
+  function treeHtml(paths, isOpen, lit = escapeHtml) {
+    const esc = escapeHtml, num = { numeric: true };
     const html = (node) => {
-      const dirs = [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
-      const files = node.files.slice().sort((a, b) => basename(a).localeCompare(basename(b), undefined, { numeric: true }));
-      const none = node.path && !dirs.length && !files.length && (!listed || listed.has(node.path));
+      const dirs = [...node.dirs.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, num));
+      const files = node.files.slice().sort((a, b) => basename(a).localeCompare(basename(b), undefined, num));
       return '<ul>' +
         dirs.map(([name, d]) => {
+          const names = [name], chain = [d.path];
+          while (!d.files.length && d.dirs.size === 1) { const [[n, c]] = d.dirs; names.push(n); chain.push(c.path); d = c; }
           const open = isOpen(d.path);
-          return `<li><button type="button" class="tree-row folder${open ? ' open' : ''}" data-dir="${escapeHtml(d.path)}" aria-expanded="${open}">${ICON.chev}<span class="label">${escapeHtml(name)}</span></button>${open ? html(d) : ''}</li>`;
+          const label = names.map(lit).join('<span class="chain-sep">/</span>');
+          return `<li><button type="button" class="tree-row folder${open ? ' open' : ''}" data-dir="${esc(d.path)}"${chain.length > 1 ? ` data-chain="${esc(chain.join('\n'))}"` : ''} aria-expanded="${open}"${chain.length > 1 ? ` title="${esc(d.path)}"` : ''}>${ICON.chev}<span class="label">${label}</span></button>${open ? html(d) : ''}</li>`;
         }).join('') +
-        files.map((f) => `<li><button type="button" class="tree-row file" data-file="${escapeHtml(f)}" title="${escapeHtml(f)}"><span class="label">${escapeHtml(basename(f))}</span></button></li>`).join('') +
-        (none ? '<li class="tree-note">No Markdown files</li>' : '') +
+        files.map((f) => `<li><button type="button" class="tree-row file" data-file="${esc(f)}" title="${esc(f)}"><span class="label">${lit(basename(f))}</span></button></li>`).join('') +
         '</ul>';
     };
-    return html(buildTree(paths, folders));
+    return html(buildTree(paths));
   }
+
+  /* Filtering the tree: as you type, the files whose path has every word you typed, with their
+     folders open. The folders you had open come back when the filter is cleared. */
+  let filterQ = '', filterScroll = 0, filterRaf = 0, filtered = false;
+  const filterTerms = () => filterQ.toLowerCase().split(/\s+/).filter(Boolean);
+  const lowered = new WeakMap(); // file list -> the same paths in lowercase, made once per listing
+  function matching(files, terms) {
+    let low = lowered.get(files);
+    if (!low) lowered.set(files, (low = files.map((f) => f.toLowerCase())));
+    return files.filter((_, i) => terms.every((t) => low[i].includes(t)));
+  }
+  // The words found in a name, in bold.
+  const litWith = (terms) => (s) => {
+    const l = s.toLowerCase(), on = new Uint8Array(s.length);
+    for (const t of terms) for (let i = l.indexOf(t); i >= 0; i = l.indexOf(t, i + 1)) on.fill(1, i, i + t.length);
+    let out = '';
+    for (let i = 0; i < s.length;) {
+      let j = i; while (j < s.length && on[j] === on[i]) j++;
+      out += on[i] ? `<b>${escapeHtml(s.slice(i, j))}</b>` : escapeHtml(s.slice(i, j));
+      i = j;
+    }
+    return out;
+  };
+  // The tree of these files, or while filtering, of the ones that match.
+  function filesHtml(files) {
+    const terms = filterTerms();
+    if (!terms.length) return treeHtml(files, dirIsOpen);
+    const hits = matching(files, terms);
+    if (!hits.length) return `<p class="tree-empty">No files match “${escapeHtml(filterQ.trim())}”.</p>`;
+    return treeHtml(hits, () => true, litWith(terms));
+  }
+  const filterInput = $('#filterInput');
+  // Draw the tree for the filter. Starting to filter keeps the tree's scroll position, and
+  // stopping goes back to it.
+  function applyFilter() {
+    const on = filterTerms().length > 0;
+    if (on && !filtered) filterScroll = $('#tree').scrollTop;
+    renderTree();
+    $('#tree').scrollTop = on ? 0 : filterScroll;
+    filtered = on;
+  }
+  function clearFilter() {
+    if (!filterQ && !filterInput.value && !filtered) return;
+    filterQ = ''; filterInput.value = ''; $('#filterClear').hidden = true;
+    cancelAnimationFrame(filterRaf);
+    applyFilter();
+  }
+  filterInput.addEventListener('input', () => {
+    filterQ = filterInput.value;
+    $('#filterClear').hidden = !filterQ;
+    cancelAnimationFrame(filterRaf);
+    filterRaf = requestAnimationFrame(applyFilter);
+  });
+  filterInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (filterInput.value) clearFilter(); else filterInput.blur(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); $('#tree .tree-row')?.focus(); }
+    else if (e.key === 'Enter') { e.preventDefault(); $('#tree .tree-row.file, #tree .tree-row.loose')?.click(); }
+  });
+  $('#filterClear').innerHTML = ICON.x;
+  $('#filterClear').addEventListener('click', () => { clearFilter(); filterInput.focus(); });
+
   // Keyboard focus survives a redraw: the row with focus is found again by what it stands for.
-  const ROW_KEYS = ['dir', 'file'];
+  const ROW_KEYS = ['dir', 'file', 'recent', 'tab'];
   function focusedRow() {
     const el = document.activeElement;
     if (!el || !$('#tree').contains(el)) return null;
@@ -1842,7 +1880,7 @@
     if (!source) { tree.innerHTML = `<p class="tree-empty">Open a file or folder to see it here.</p>`; return; }
     if (!source.files.length) { tree.innerHTML = `<p class="tree-empty">No Markdown files in this folder yet.</p>`; return; }
     const focus = focusedRow();
-    tree.innerHTML = treeHtml(source.files, dirIsOpen);
+    tree.innerHTML = filesHtml(source.files);
     refocusRow(focus);
     $('#rootName').textContent = source.name;
     $('#rootName').title = source.info?.root || source.name;
@@ -1851,104 +1889,129 @@
   }
 
   /* ------------------------------------------------------------ sidebar (desktop app) */
-  // The sidebar is the folder of the file in front, and nothing else: its Markdown files by
-  // name, its subfolders closed until you open them. Nothing in it moves when you open a file.
-  // Files you opened before are in File ▸ Open Recent and in "Find a file"; folders you opened
-  // are behind the button at the bottom.
-  let recentList = { projects: [], files: [] };
-
-  const activeFolder = () => (source?.info && !source.info.single ? source.info.root : null);
+  // At the top, the workspaces you chose, in the order you keep them; then, for the one in
+  // front, the files you opened there lately and its Markdown files. The sidebar changes only
+  // when the workspace does. Files outside every workspace are listed under Loose files.
+  let recentList = { workspaces: [], files: [] };
   const activeDocPath = () => (state.path && source?.info?.root ? source.info.root + '/' + state.path : null);
 
   async function loadRecents() {
     try { recentList = await invoke('recents'); } catch { return; }
-    renderSwitcher();
+    spaces = recentList.workspaces;
+    await reconcile();
+    renderTree();
     if (!$('#quickOpen').hidden) renderQuick(true);
   }
 
+  let drawnSpace; // the space the sidebar shows now
   function renderAppSidebar() {
-    const tree = $('#tree'), top = tree.scrollTop, focus = focusedRow();
-    if (!source) tree.innerHTML = `<p class="tree-empty">Open a file and its folder shows here.</p>`;
+    const tree = $('#tree'), src = treeSrc(), esc = escapeHtml;
+    let top = tree.scrollTop, focus = focusedRow();
+    if (drawnSpace !== space) { // another space: its own scroll position, and no filter
+      drawnSpace = space; top = spaceMemo.get(space)?.scroll || 0; focus = null;
+      filterQ = ''; filterInput.value = ''; $('#filterClear').hidden = true; filtered = false;
+      cancelAnimationFrame(filterRaf);
+    }
+    renderSpaces();
+    $('.side-search').hidden = !space;
+    if (space === LOOSE) tree.innerHTML = looseHtml();
+    else if (!space) {
+      tree.innerHTML = `<p class="tree-empty">${spaces.length ? 'Choose a workspace above to see its files.' : 'Add a folder you work in with the + button above. Its Markdown files show here.'}</p>`;
+    } else if (!src) tree.innerHTML = '';
+    else if (filterTerms().length) tree.innerHTML = filesHtml(src.files);
     else {
-      const esc = escapeHtml;
-      tree.innerHTML = `<div class="side-label" title="${esc(source.info.root)}">${esc(source.name)}</div>` +
-        (source.files.length || source.folders.length
-          ? treeHtml(source.files, dirIsOpen, source.folders, source.info.single ? source.listed : null)
-          : `<p class="tree-empty">No Markdown files in this folder yet.</p>`);
+      tree.innerHTML = recentHtml() + '<div class="side-label">Files</div>' +
+        (src.files.length ? filesHtml(src.files) : `<p class="tree-empty">No Markdown files in ${esc(src.name)} yet.</p>`);
     }
     tree.scrollTop = top;
     refocusRow(focus);
     markActiveInTree();
-    renderSwitcher();
     paintChanged();
   }
 
-  // The button at the bottom names the folder you're in; its menu lists the folders you've
-  // opened ("recent locations"), which keep their places, and opens another.
-  const switcherOpen = () => !$('#switchMenu').hidden;
-  let switchOrder = []; // the rows as they were when the menu opened: pinning one doesn't move it under the pointer
-  function renderSwitcher() {
-    if (!TAURI) return;
-    const esc = escapeHtml, cur = activeFolder();
-    $('#switchBtn').innerHTML = `<span class="proj-icon">${ICON.folder}</span><span class="label">${esc(source ? source.name : 'Folders')}</span>${ICON.chev}`;
-    $('#switchBtn').title = source ? `${source.info.root}\nRecent locations` : 'Recent locations';
-    if (!switcherOpen()) return;
-    const menu = $('#switchMenu'), focus = document.activeElement?.closest?.('#switchMenu [data-proj]')?.dataset.proj;
-    const row = (p) => {
-      const here = p.path === cur;
-      return `<li class="side-row"><button type="button" role="menuitem" class="tree-row folder-link${here ? ' current' : ''}" data-proj="${esc(p.path)}"${here ? ' aria-current="true"' : ''} title="${esc(p.place ? p.place + '/' + p.name : p.path)}"><span class="proj-icon">${ICON.folder}</span><span class="label">${esc(p.name)}</span><span class="doc-where">${esc(p.place)}</span></button>
-        <span class="row-actions"><button type="button" data-pin="${esc(p.path)}" aria-pressed="${p.pinned}" title="${p.pinned ? 'Unpin' : 'Pin to the top'}" aria-label="${p.pinned ? 'Unpin' : 'Pin'} ${esc(p.name)}">${ICON.pin}</button><button type="button" data-forget="${esc(p.path)}" title="Remove from this list" aria-label="Remove ${esc(p.name)} from this list">${ICON.x}</button></span></li>`;
-    };
-    const at = (p) => { const i = switchOrder.indexOf(p.path); return i < 0 ? switchOrder.length : i; };
-    const list = recentList.projects.slice().sort((a, b) => at(a) - at(b));
-    menu.innerHTML = `<div class="switch-head">Recent locations</div>` +
-      (list.length ? `<ul class="doc-list">${list.map(row).join('')}</ul>` : `<p class="tree-empty">Folders you open are kept here.</p>`) +
-      `<div class="switch-foot">${source?.kind === 'app' ? '<button type="button" role="menuitem" class="tree-row" data-deleted-files><span class="label">Deleted Files…</span></button>' : ''}<button type="button" role="menuitem" class="tree-row" data-open-folder><span class="label">Open Folder…</span><kbd>${MOD}${SHIFT}O</kbd></button></div>`;
-    if (focus) $$('#switchMenu [data-proj]').find((el) => el.dataset.proj === focus)?.focus({ preventScroll: true });
+  // The workspaces, then Loose files when there are any. ⌘1 to ⌘9 go to the first nine.
+  let listedSpace;
+  function renderSpaces() {
+    const list = $('#spaceList'), esc = escapeHtml;
+    const focus = document.activeElement?.closest?.('#spaceList [data-space]')?.dataset.space;
+    const loose = spaceTabs(LOOSE).length;
+    // A dot on a space with unsaved edits in one of its tabs.
+    const edited = new Set(tabs.filter((t) => (t.id === activeId ? state.dirty : t.dirty)).map((t) => t.space));
+    const row = (k, name, extra, tip, cls = '') => `<li><button type="button" class="space-row${k === space ? ' current' : ''}${edited.has(k) ? ' dirty' : ''}${cls}" data-space="${esc(k)}"${k === space ? ' aria-current="true"' : ''} title="${esc(tip)}${edited.has(k) ? ' (unsaved edits)' : ''}"><span class="space-mark" aria-hidden="true"></span><span class="label">${esc(name)}</span>${extra}</button></li>`;
+    list.innerHTML = spaces.map((w, i) => row(w.path, w.name, i < 9 ? `<kbd>${MOD}${i + 1}</kbd>` : '',
+      w.missing ? `Folio can’t find ${w.place}/${w.name}. If it’s on a drive, connect the drive.` : `${w.place}/${w.name}`, w.missing ? ' missing' : '')).join('') +
+      (loose ? row(LOOSE, 'Loose files', `<span class="space-count">${loose}</span>`, 'Open files that aren’t in any of your workspaces', ' loose') : '') +
+      (spaces.length || loose ? '' : '<li class="tree-empty">Folders you add stay here, in the order you put them.</li>');
+    if (focus) $$('#spaceList [data-space]').find((el) => el.dataset.space === focus)?.focus({ preventScroll: true });
+    if (listedSpace !== space) { listedSpace = space; $('#spaceList .current')?.scrollIntoView({ block: 'nearest' }); }
   }
-  function toggleSwitcher(open = !switcherOpen()) {
-    if (!TAURI || open === switcherOpen()) return;
-    $('#switchMenu').hidden = !open;
-    $('#switchBtn').setAttribute('aria-expanded', open);
-    if (!open) return;
-    switchOrder = recentList.projects.map((p) => p.path);
-    renderSwitcher();
-    ($('#switchMenu .current') || $('#switchMenu .tree-row'))?.focus({ preventScroll: true });
-  }
-  $('#switchBtn')?.addEventListener('click', () => toggleSwitcher());
-  $('#switchMenu')?.addEventListener('click', (e) => {
-    const t = e.target;
-    const pin = t.closest('[data-pin]');
-    if (pin) { invoke('recent_pin', { path: pin.dataset.pin, pinned: pin.getAttribute('aria-pressed') !== 'true' }); return; }
-    const forget = t.closest('[data-forget]');
-    if (forget) { invoke('recent_forget', { path: forget.dataset.forget }); return; }
-    if (t.closest('[data-open-folder]')) { toggleSwitcher(false); openFolderPicker(); return; }
-    if (t.closest('[data-deleted-files]')) { toggleSwitcher(false); openDeleted(); return; }
-    const row = t.closest('[data-proj]');
-    if (!row) return;
-    const newTab = e.metaKey || e.ctrlKey;
-    toggleSwitcher(false);
-    if (row.dataset.proj !== activeFolder() || newTab) openRecent(row.dataset.proj, null, newTab ? 'tab' : 'here');
+  $('#addSpaceBtn').innerHTML = ICON.newFile;
+  $('#addSpaceBtn').title = `Add a workspace (${MOD}${SHIFT}O)`;
+  $('#addSpaceBtn').addEventListener('click', () => openFolderPicker());
+  $('#spaceList').addEventListener('click', (e) => {
+    const row = e.target.closest('[data-space]');
+    if (row) queue(() => switchSpace(row.dataset.space));
   });
-  $('#switchMenu')?.addEventListener('contextmenu', (e) => {
-    const row = e.target.closest('[data-proj]');
-    if (row) projectMenu(e, row.dataset.proj);
+  $('#spaceList').addEventListener('contextmenu', (e) => {
+    const row = e.target.closest('[data-space]');
+    if (row && row.dataset.space !== LOOSE) spaceMenu(e, row.dataset.space);
   });
-  $('#sideSwitch')?.addEventListener('keydown', (e) => {
-    if (e.metaKey || e.ctrlKey || e.altKey || !switcherOpen()) return;
-    const rows = $$('#switchMenu .tree-row'), i = rows.indexOf(document.activeElement);
+  $('#spaceList').addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const rows = $$('#spaceList .space-row'), i = rows.indexOf(document.activeElement);
     switch (e.key) {
-      case 'ArrowDown': rows[i < 0 ? 0 : Math.min(rows.length - 1, i + 1)]?.focus(); break;
-      case 'ArrowUp': rows[i < 0 ? rows.length - 1 : Math.max(0, i - 1)]?.focus(); break;
+      case 'ArrowDown': rows[Math.min(rows.length - 1, i + 1)]?.focus(); break;
+      case 'ArrowUp': rows[Math.max(0, i - 1)]?.focus(); break;
       case 'Home': rows[0]?.focus(); break;
       case 'End': rows[rows.length - 1]?.focus(); break;
-      case 'Escape': toggleSwitcher(false); $('#switchBtn').focus(); break;
       default: return;
     }
-    e.preventDefault(); e.stopPropagation();
+    e.preventDefault();
   });
-  // A click anywhere else puts the menu away.
-  document.addEventListener('mousedown', (e) => { if (TAURI && switcherOpen() && !e.target.closest?.('#sideSwitch')) toggleSwitcher(false); });
+
+  // Up to five files you opened lately in this workspace, latest first, each with its folder.
+  // The rule that keeps it still: it only changes while the pointer isn't over it and none of
+  // its rows has the keyboard focus, so a row never moves as you click it; it catches up when
+  // you move away.
+  const RECENT_HERE = 5;
+  let recentShown = null, overRecent = false; // [space, rows] as last drawn
+  const holdingRecent = () => overRecent || !!document.activeElement?.closest?.('.recent-list') && document.activeElement.matches(':focus-visible');
+  function recentHtml() {
+    let rows = recentShown?.[0] === space && holdingRecent() ? recentShown[1] : null;
+    if (!rows) {
+      const pre = space + '/', front = activeDocPath();
+      rows = recentList.files.filter((d) => d.path.startsWith(pre) && d.path !== front).slice(0, RECENT_HERE)
+        .map((d) => { const rel = d.path.slice(pre.length); return { rel, name: d.name.replace(MD_RE, ''), folder: rel.includes('/') ? d.folder : '' }; });
+      recentShown = [space, rows];
+    }
+    if (!rows.length) return '';
+    const esc = escapeHtml;
+    return `<div class="side-label">Recent here</div><ul class="recent-list">${rows.map((r) =>
+      `<li><button type="button" class="tree-row recent" data-recent="${esc(r.rel)}" title="${esc(r.rel)}"><span class="label">${esc(r.name)}</span><span class="doc-where">${esc(r.folder)}</span></button></li>`).join('')}</ul>`;
+  }
+  const recentCatchUp = () => { if (TAURI && space && space !== LOOSE && !holdingRecent()) renderTree(); };
+  $('#tree').addEventListener('pointerover', (e) => { overRecent = !!e.target.closest('.recent-list'); });
+  $('#tree').addEventListener('pointerout', (e) => {
+    if (overRecent && !e.relatedTarget?.closest?.('.recent-list')) { overRecent = false; recentCatchUp(); }
+  });
+  $('#tree').addEventListener('focusout', (e) => {
+    if (e.target.closest?.('.recent-list') && !e.relatedTarget?.closest?.('.recent-list')) setTimeout(recentCatchUp);
+  });
+
+  // The loose files: the open files that are outside every workspace, each with its folder.
+  function looseHtml() {
+    const terms = filterTerms(), esc = escapeHtml;
+    const rows = spaceTabs(LOOSE).map((t) => {
+      const src = sources.get(t.root), p = pathOf(t) || '';
+      const full = src ? `${src.info.root}/${p}` : p;
+      return { t, name: basename(p).replace(MD_RE, '') || src?.name || 'Untitled', folder: basename(dirname(full)), full };
+    }).filter((r) => terms.every((q) => r.full.toLowerCase().includes(q)));
+    if (!rows.length) return `<p class="tree-empty">${terms.length ? `No loose files match “${esc(filterQ.trim())}”.` : 'No loose files are open.'}</p>`;
+    const lit = terms.length ? litWith(terms) : esc;
+    return `<div class="side-label">Loose files</div><ul class="doc-list">${rows.map(({ t, name, folder, full }) =>
+      `<li class="side-row"><button type="button" class="tree-row loose" data-tab="${t.id}" title="${esc(full)}"><span class="label">${lit(name)}</span><span class="doc-where">${esc(folder)}</span></button>` +
+      `<span class="row-actions"><button type="button" data-promote="${t.id}" title="Add “${esc(folder)}” as a workspace" aria-label="Add ${esc(folder)} as a workspace">${ICON.folderPlus}</button></span></li>`).join('')}</ul>`;
+  }
 
   // Right-click menus (native menus in the app).
   let ctxActions = {};
@@ -1962,29 +2025,48 @@
     });
     invoke('context_menu', { items }).catch(() => {});
   }
-  function projectMenu(e, p) {
-    const pinned = recentList.projects.find((x) => x.path === p)?.pinned;
-    contextMenu(e, [['Open', () => openRecent(p, null, 'here')], ['Open in New Tab', () => openRecent(p, null, 'tab')], ['Open in New Window', () => openRecent(p, null, 'window')], '-',
-      [pinned ? 'Unpin' : 'Pin to Top', () => invoke('recent_pin', { path: p, pinned: !pinned })], ['Remove from This List', () => invoke('recent_forget', { path: p })]]);
+  function spaceMenu(e, path) {
+    const i = spaces.findIndex((s) => s.path === path), w = spaces[i];
+    if (!w) return;
+    const fail = (err) => toast(err.message);
+    const items = [
+      ['Open in New Window', () => invoke('workspace_window', { path }).catch(fail)],
+      ['Show in Finder', () => invoke('workspace_reveal', { path }).catch(fail)],
+      ['Deleted Files…', async () => { await switchSpace(path); if (space === path) openDeleted(spaceRoot.get(path)); }], '-'];
+    if (i > 0) items.push(['Move Up', () => invoke('workspace_move', { path, by: -1 })]);
+    if (i < spaces.length - 1) items.push(['Move Down', () => invoke('workspace_move', { path, by: 1 })]);
+    items.push('-', ['Remove from Workspaces', async () => {
+      await invoke('workspace_remove', { path }).catch(fail);
+      toast(`Removed ${w.name} from your workspaces. Nothing on disk changed.`);
+    }]);
+    contextMenu(e, items);
   }
   $('#tree').addEventListener('contextmenu', (e) => {
     if (!TAURI) return;
     const row = e.target.closest('.tree-row');
-    if (row?.dataset.file && source?.kind === 'app') {
-      const f = row.dataset.file;
-      const root = source.rootId;
+    const f = row?.dataset.file ?? row?.dataset.recent, src = treeSrc();
+    if (f && src) {
+      const root = src.rootId;
       contextMenu(e, [['Open', () => navigate(root, f)], ['Open in New Tab', () => openTab(root, f)], '-',
-        ['Show in Finder', () => invoke('reveal', { root, path: f }).catch((err) => toast(err.message))], ['Version History…', () => openHistory(f, root)], '-', ['Move to Trash', () => trashFile(f)]]);
+        ['Show in Finder', () => invoke('reveal', { root, path: f }).catch((err) => toast(err.message))], ['Version History…', () => openHistory(f, root)], '-', ['Move to Trash', () => trashFile(root, f)]]);
+    } else if (row?.dataset.tab) {
+      const t = tabs.find((x) => x.id === +row.dataset.tab);
+      if (!t) return;
+      const folder = sources.get(t.root)?.name || 'its folder';
+      contextMenu(e, [['Add “' + folder + '” as Workspace', () => promoteTab(t.id)], '-',
+        ['Show in Finder', () => { const p = pathOf(t); if (p) invoke('reveal', { root: t.root, path: p }).catch((err) => toast(err.message)); }],
+        ['Version History…', () => { const p = pathOf(t); if (p) openHistory(p, t.root); }], '-', ['Close Tab', () => closeTab(t.id)]]);
     }
   });
 
   // Move a file to the Trash (it can be put back from there). Tabs showing it close.
-  async function trashFile(path) {
+  async function trashFile(root, path) {
     if (!(await askUser(`Move “${basename(path)}” to the Trash?`, 'Move to Trash'))) return;
-    const root = source.rootId;
-    const showing = tabs.filter((t) => t.root === root && (t.id === activeId ? state.path : t.path) === path);
+    const src = sources.get(root);
+    if (!src) return;
+    const showing = tabs.filter((t) => t.root === root && pathOf(t) === path);
     for (const t of showing) { t.dirty = false; if (t.id === activeId) { clearTimeout(saveTimer); state.dirty = false; state.path = null; } }
-    const gk = keyOf(source, path);
+    const gk = keyOf(src, path);
     quietGone.add(gk); setTimeout(() => quietGone.delete(gk), 10000);
     changed.delete(gk);
     try { await invoke('trash_file', { root, path }); }
@@ -2001,7 +2083,7 @@
   // marks, with that version as the one you read), or put it back.
   const hist = { mode: null, root: null, path: null, versions: [], deleted: null, gone: [], sel: -1, texts: new Map() };
   const historyOpen = () => !$('#history').hidden;
-  const histOk = () => TAURI && source?.kind === 'app';
+  const histOk = () => !!TAURI;
   function when(ms) {
     const d = new Date(ms), mins = Math.floor((Date.now() - ms) / 60000);
     if (mins < 1) return 'just now';
@@ -2024,6 +2106,7 @@
   }
   async function openDeleted(root = source?.rootId) {
     if (!histOk()) return;
+    if (root == null) { toast('Choose a workspace first'); return; }
     let gone;
     try { gone = await invoke('history_deleted', { root }); } catch (e) { toast(e.message); return; }
     Object.assign(hist, { mode: 'deleted', root, path: null, gone, sel: gone.length ? 0 : -1, texts: new Map() });
@@ -2085,7 +2168,7 @@
   async function compareVersion(path, id) {
     const root = hist.root, old = await histText(path, id);
     closeHistory();
-    if (source?.rootId !== root || state.path !== path) await navigate(root, path);
+    if (source?.rootId !== root || state.path !== path) await goTo(root, path);
     if (source?.rootId !== root || state.path !== path) return;
     if (state.view === 'write') await setView('read');
     if (old === state.text) { toast('That version is the same as the file now'); return; }
@@ -2110,7 +2193,7 @@
     closeHistory();
     if (gone) { await sources.get(root)?.refresh(); renderTree(); }
     if (source?.rootId === root && state.path === path) await onFileChanged(path);
-    else await navigate(root, path);
+    else await goTo(root, path);
     toast(`Restored ${basename(path)}`);
   }
 
@@ -2134,22 +2217,26 @@
     else if (act === 'copy') { try { await copyText(await histText(...pick)); toast('Copied'); } catch (err) { toast(err.message); } }
   });
 
-  // Reopen a folder or file you opened before: in this tab, a new tab (⌘-click), or a new window.
-  // A file comes back with its own folder, whichever folder it was opened from last time.
-  async function openRecent(path, file, how = 'here') {
-    try { await invoke('recent_open', { path, file: file || null, newWindow: how === 'window', here: how === 'here' }); }
+  // Reopen a file you opened before: in this tab, a new tab (⌘-click), or a new window. It opens
+  // in its workspace, which comes to the front.
+  async function openRecent(path, how = 'here') {
+    try { await invoke('recent_open', { path, newWindow: how === 'window', here: how === 'here' }); }
     catch (e) { toast(e.message); loadRecents(); }
   }
 
   $('#tree').addEventListener('click', (e) => {
+    const promote = e.target.closest('[data-promote]');
+    if (promote) { promoteTab(+promote.dataset.promote); return; }
     const row = e.target.closest('.tree-row'); if (!row) return;
     // Browsers on the Mac don't focus a button you click; the arrow keys need a place to start from.
     row.focus({ preventScroll: true });
-    const newTab = e.metaKey || e.ctrlKey;
-    if (row.dataset.dir) setDirOpen(row.dataset.dir, !dirIsOpen(row.dataset.dir));
-    else if (row.dataset.file) {
-      if (TAURI && source) (newTab ? openTab : navigate)(source.rootId, row.dataset.file);
-      else openFile(row.dataset.file);
+    const newTab = e.metaKey || e.ctrlKey, d = row.dataset;
+    if (d.dir) setDirOpen(d.chain ? d.chain.split('\n') : [d.dir], !dirIsOpen(d.dir));
+    else if (d.tab) activateTab(+d.tab);
+    else if (d.file ?? d.recent) {
+      const f = d.file ?? d.recent, src = treeSrc();
+      if (TAURI && src) goTo(src.rootId, f, { newTab });
+      else if (!TAURI) openFile(f);
     }
   });
 
@@ -2164,7 +2251,7 @@
     const go = (el) => el?.focus();
     switch (e.key) {
       case 'ArrowDown': go(rows[i + 1]); break;
-      case 'ArrowUp': go(rows[i - 1]); break;
+      case 'ArrowUp': if (i > 0) go(rows[i - 1]); else if (filterInput.offsetParent) filterInput.focus(); break;
       case 'Home': go(rows[0]); break;
       case 'End': go(rows[rows.length - 1]); break;
       case 'ArrowRight':
@@ -2178,7 +2265,8 @@
         break;
       }
       case 'Escape':
-        if (state.view !== 'read' && editor) editor.focus(); else row.blur();
+        if (filterQ) { clearFilter(); filterInput.focus(); }
+        else if (state.view !== 'read' && editor) editor.focus(); else row.blur();
         break;
       default: return;
     }
@@ -2191,11 +2279,10 @@
     const dirs = dirsAbove(path);
     if (TAURI) {
       const src = source;
-      if (!src) return;
+      if (!src || src !== treeSrc()) return; // a loose file: the sidebar lists the open ones
       const closed = dirs.filter((d) => !src.dirs.has(d));
       for (const d of closed) src.dirs.add(d);
       if (closed.length) { saveTreeDirs(src); renderTree(); }
-      syncDirs(src);
       return;
     }
     const closed = dirs.filter((d) => !openDirs.has(d));
@@ -2204,22 +2291,34 @@
   }
   let scrolledTo = null;
   function markActiveInTree() {
-    const full = activeDocPath();
-    for (const r of $$('#tree .tree-row.file')) r.classList.toggle('active', !!state.path && r.dataset.file === state.path);
+    const full = activeDocPath(), here = !!state.path && source === treeSrc();
+    for (const r of $$('#tree .tree-row.file')) r.classList.toggle('active', here && r.dataset.file === state.path);
+    for (const r of $$('#tree .tree-row.loose')) r.classList.toggle('active', +r.dataset.tab === activeId);
+    for (const r of $$('#tree .tree-row.active')) r.setAttribute('aria-current', 'page');
+    for (const r of $$('#tree .tree-row[aria-current]:not(.active)')) r.removeAttribute('aria-current');
     markDirtyInTree();
     // Scroll only when a different document comes to the front, never on a redraw, and only as
     // far as it takes to bring its row into view.
-    const row = $('#tree .tree-row.file.active');
-    if (row && full !== scrolledTo) { scrolledTo = full; row.scrollIntoView({ block: 'nearest' }); }
+    // Not while the pointer is on Recent here: the list you're clicking in stays where it is.
+    const row = $('#tree .tree-row.file.active, #tree .tree-row.loose.active');
+    if (row && full !== scrolledTo) { scrolledTo = full; if (!overRecent) row.scrollIntoView({ block: 'nearest' }); }
   }
+  // A dot on the rows of files with unsaved edits (in a tab in front or behind).
   function markDirtyInTree() {
-    for (const r of $$('#tree .tree-row.file')) r.classList.toggle('dirty', r.dataset.file === state.path && state.dirty);
+    const src = treeSrc(), dirty = (t) => (t.id === activeId ? state.dirty : t.dirty);
+    const k = activeTab()?.space, row = k && $$('#spaceList [data-space]').find((el) => el.dataset.space === k);
+    if (row && row.classList.contains('dirty') !== spaceTabs(k).some(dirty)) renderSpaces();
+    const edited = new Set(tabs.filter((t) => src && t.root === src.rootId && dirty(t)).map(pathOf));
+    if (!TAURI && state.dirty) edited.add(state.path);
+    for (const r of $$('#tree .tree-row.file')) r.classList.toggle('dirty', edited.has(r.dataset.file));
+    for (const r of $$('#tree .tree-row.loose')) { const t = tabs.find((x) => x.id === +r.dataset.tab); r.classList.toggle('dirty', !!t && dirty(t)); }
   }
 
   // New file
   function updateNewFileButton() { $('#newFileBtn').hidden = !TAURI && !source?.canCreate?.(); }
   function startNewFile() {
-    if (!source?.canCreate?.()) return;
+    const src = TAURI ? source || spaceSrc() : source; // in the app, the workspace's folder when nothing is open
+    if (!src?.canCreate?.()) return;
     if (!settings.sidebar) setSetting('sidebar', true, false);
     $('#newFileRow')?.remove();
     const dir = state.path ? dirname(state.path) : '';
@@ -2241,10 +2340,10 @@
       const title = basename(name).replace(MD_RE, '').replace(/[-_]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
       try {
         if (!TAURI && !(await leaveCurrentFile())) return;
-        const created = await source.create(name, `# ${title}\n\n`);
+        const created = await src.create(name, `# ${title}\n\n`);
         row.remove();
         renderTree();
-        if (TAURI) await openTab(source.rootId, created);
+        if (TAURI) await openTab(src.rootId, created);
         else await openFile(created, { force: true });
         await setView(narrow() ? 'write' : (state.view === 'read' ? 'split' : state.view));
         editor?.view.dispatch({ selection: { anchor: editor.view.state.doc.length } });
@@ -2283,22 +2382,24 @@
     return { score: score - s.length * 0.01, idx };
   }
   let quickNewTab = false;
+  // The folder ⌘P looks in: the workspace in front (app), or the server's folder.
+  const quickSrc = () => (TAURI ? spaceSrc() || source : source);
   // An item is a file of the folder in front (`f`), or one you opened before, from anywhere (`doc`).
   async function quickPick(it, newTab) {
     newTab = newTab || quickNewTab;
     quickNewTab = false;
+    const qs = quickSrc();
     if (it.hit) {
       const { path, line } = it.hit;
-      if (TAURI && (newTab || !activeTab())) await openTab(source.rootId, path);
-      else if (TAURI) await navigate(source.rootId, path);
+      if (TAURI) await goTo(qs.rootId, path, { newTab });
       else await openFile(path);
       if (state.path === path) showLine(line, quickHits.q || '');
-    } else if (it.doc) openRecent(it.doc.path, null, newTab ? 'tab' : 'here');
-    else if (TAURI && (newTab || !activeTab())) openTab(source.rootId, it.f);
+    } else if (it.doc) openRecent(it.doc.path, newTab ? 'tab' : 'here');
+    else if (TAURI) goTo(qs.rootId, it.f, { newTab });
     else openFile(it.f);
   }
   function openQuick() {
-    if (!source && !recentList.files.length) { openFilePicker(); return; }
+    if (!quickSrc() && !recentList.files.length) { openFilePicker(); return; }
     $('#quickOpen').hidden = false;
     quickOrder = null;
     const inp = $('#quickInput'); inp.value = ''; renderQuick(); inp.focus();
@@ -2311,9 +2412,9 @@
   let quickOrder = null; // the recent files as they were when the list opened: pinning one doesn't move it
   // `keep`: the list changed behind an open finder (you pinned a row); stay on the row you were on.
   function renderQuick(keep = false) {
-    const q = $('#quickInput').value.trim();
-    const files = source?.files || [];
-    const base = source?.info?.root, front = activeDocPath();
+    const q = $('#quickInput').value.trim(), qs = quickSrc();
+    const files = qs?.files || [];
+    const base = qs?.info?.root, front = activeDocPath();
     const recent = recentList.files.filter((d) => d.path !== front).sort((a, b) => b.pinned - a.pinned);
     if (!quickOrder) {
       quickOrder = recent.map((d) => d.path);
@@ -2348,7 +2449,7 @@
       const lit = new Set(m ? m.idx : []);
       const mark = (text, from, to) => [...text.slice(from, to)].map((ch, j) => (lit.has(from + j) ? `<b>${esc(ch)}</b>` : esc(ch))).join('');
       // Headings only while nothing is typed and there are recent files to tell apart; a search is one list, best match first.
-      const g = !grouped ? null : hit ? 'In files' : q ? 'Files' : doc ? 'Recent' : source.name;
+      const g = !grouped ? null : hit ? 'In files' : q ? 'Files' : doc ? 'Recent' : qs.name;
       const head = g && g !== group ? `<li class="group">${esc(g)}</li>` : '';
       group = g;
       if (hit) {
@@ -2374,11 +2475,12 @@
   function searchQuick() {
     clearTimeout(searchT);
     const q = $('#quickInput').value.trim();
-    if (q.length < 2 || !source?.search) { quickHits = { q, hits: [] }; return; }
+    const qs = quickSrc();
+    if (q.length < 2 || !qs?.search) { quickHits = { q, hits: [] }; return; }
     const seq = ++searchSeq;
     searchT = setTimeout(async () => {
       let hits = [];
-      try { hits = await source.search(q); } catch {}
+      try { hits = await qs.search(q); } catch {}
       if (seq !== searchSeq || $('#quickOpen').hidden) return;
       quickHits = { q, hits };
       renderQuick(true);
@@ -2492,10 +2594,10 @@
     doc.innerHTML = TAURI ? `
       <section class="welcome">
         <h1>Read Markdown the way it was meant to look.</h1>
-        <p>Open a single file or a whole folder of notes to read or edit. Everything stays on this computer — nothing is uploaded anywhere.</p>
+        <p>Add the folders you work in as workspaces, or open a single file to read or edit. Everything stays on this computer — nothing is uploaded anywhere.</p>
         <div class="actions">
           <button class="btn primary" id="wOpenFile">${ICON.open}Open file</button>
-          <button class="btn" id="wOpenFolder">${ICON.folder}Open folder</button>
+          <button class="btn" id="wOpenFolder">${ICON.folder}Add workspace</button>
           <button class="btn" id="wNewFile">${ICON.newFile}New file</button>
         </div>
         <div class="dropzone">Or drop a <code>.md</code> file or folder anywhere in this window.<br>
@@ -2524,8 +2626,9 @@
   $('#followBtn').title = `Follow changes: show each file as it’s written (${MOD}${SHIFT}L)`;
   $('#printBtn').innerHTML = ICON.print;
   $('#settingsBtn').innerHTML = ICON.settings;
-  $('.search-icon').outerHTML = ICON.search.replace('class="icon"', 'class="icon search-icon" style="width:15px;height:15px"');
-  $('#quickOpenBtn kbd').textContent = `${MOD}P`;
+  $('.filter-icon').outerHTML = ICON.filter.replace('class="icon"', 'class="icon filter-icon"');
+  $('#quickOpenBtn').innerHTML = ICON.search;
+  $('#quickOpenBtn').title = `Find a file, or text in files (${MOD}P)`;
   $('#sidebarClose').title = `Hide sidebar (${MOD}\\)`;
   $('#sidebarOpen').title = `Show sidebar (${MOD}\\)`;
   $('#settingsBtn').title = 'Settings';
@@ -2562,6 +2665,13 @@
     // In the app these shortcuts belong to the menu bar, which runs the same actions (menuAction).
     if (TAURI && mod && (['s', 'p', 'o', '\\'].includes(key) || (e.shiftKey && key === 'e') || (e.altKey && key === 'n'))) return;
     if (TAURI && mod && e.shiftKey && (e.code === 'BracketLeft' || e.code === 'BracketRight')) { e.preventDefault(); cycleTab(e.code === 'BracketRight' ? 1 : -1); return; }
+    // ⌘1 to ⌘9: the workspaces, in the sidebar's order. (The views moved to ⌥⌘1 to ⌥⌘3.)
+    if (TAURI && mod && !e.shiftKey && !e.altKey && /^Digit[1-9]$/.test(e.code)) {
+      e.preventDefault();
+      const w = spaces[+e.code.slice(5) - 1];
+      if (w) queue(() => switchSpace(w.path));
+      return;
+    }
     if (mod && key === 's') { e.preventDefault(); save({ manual: true }); }
     else if (mod && key === 'p' && !e.shiftKey) { e.preventDefault(); openQuick(); }
     else if (mod && key === 'k' && !e.shiftKey && !inField) { e.preventDefault(); openQuick(); }
@@ -2592,18 +2702,213 @@
 
 
   /* ------------------------------------------------------------ tabs (desktop app) */
-  // Each tab is one document from one of the window's folders. The tab in front lives in
-  // `state`/`source`/the editor; the others keep a snapshot (text, unsaved edits, view,
-  // scroll, and the editor with its undo history).
+  // Each tab is one document from one of the window's folders, and belongs to a space: a
+  // workspace (by its path) or the loose files. The tab bar shows the space in front; the tabs
+  // of the others wait, with their edits. The tab in front lives in `state`/`source`/the
+  // editor; the others keep a snapshot (text, unsaved edits, view, scroll, and the editor with
+  // its undo history). A tab brought back from last time holds only its path until shown.
   const tabs = [];
   let activeId = null, nextTabId = 1;
   const sources = new Map(); // folder id -> source
   const activeTab = () => tabs.find((t) => t.id === activeId) || null;
-  // The tab showing a file. The same file can be reached through two folders (its own, and a
-  // larger one you opened as a folder), so it's also matched by where it is on disk.
+  const pathOf = (t) => (t.id === activeId ? state.path : t.path);
+  // The tab showing a file. The same file can be reached through two folders (a workspace and
+  // one inside it, say), so it's also matched by where it is on disk.
   const diskPath = (root, path) => (path && sources.get(root) ? sources.get(root).info.root + '/' + path : null);
-  const findTab = (root, path) => tabs.find((t) => t.root === root && t.path === path)
-    || (diskPath(root, path) ? tabs.find((t) => diskPath(t.root, t.path) === diskPath(root, path)) : undefined);
+  const findTab = (root, path) => tabs.find((t) => t.root === root && pathOf(t) === path)
+    || (diskPath(root, path) ? tabs.find((t) => diskPath(t.root, pathOf(t)) === diskPath(root, path)) : undefined);
+
+  /* Spaces: the workspaces (`spaces`, in your order) and the loose files. */
+  const LOOSE = ':loose';
+  let spaces = [];   // the workspaces, from the app's list
+  let space = null;  // the one in front: a workspace's path, LOOSE, or null for none yet
+  const spaceRoot = new Map();  // workspace path -> its folder's id in this window
+  const spaceMemo = new Map();  // space -> { tab: the tab in front there, scroll: the sidebar's }
+  const loadedSpaces = new Set(); // spaces this window has shown
+  const ownedSpaces = new Set();  // …and those whose tabs it keeps for next time
+  const spaceOf = (root) => { const src = sources.get(root); return !src ? null : src.info.single ? LOOSE : src.info.root; };
+  const spaceTabs = (k) => tabs.filter((t) => t.space === k);
+  const spaceSrc = () => (space && space !== LOOSE ? sources.get(spaceRoot.get(space)) || null : null);
+  const spaceName = (k) => (k === LOOSE ? 'Loose files' : spaces.find((w) => w.path === k)?.name || basename(k || ''));
+  // Things the app or a click starts, one after another (a switch waits for the last one).
+  const queue = (fn) => (draining = draining.then(fn).catch((e) => console.error(e)));
+
+  // Show a space's folder and its remembered tabs in this window (once).
+  async function loadSpace(k) {
+    if (loadedSpaces.has(k) && (k === LOOSE || sources.has(spaceRoot.get(k)))) return true;
+    let res;
+    try { res = await invoke('space_open', { space: k === LOOSE ? null : k }); }
+    catch (e) { toast(e.message); return false; }
+    await syncRoots();
+    loadedSpaces.add(k);
+    if (res.owner) ownedSpaces.add(k);
+    if (res.root != null) spaceRoot.set(k, res.root);
+    res.tabs.forEach((s, i) => {
+      if (!sources.has(s.root) || findTab(s.root, s.path)) return;
+      const t = newTab(s.root, s.path);
+      t.unloaded = true;
+      tabs.push(t);
+      if (i === res.active) spaceMemo.set(k, { ...spaceMemo.get(k), tab: t.id });
+    });
+    return true;
+  }
+  function newTab(root, path) {
+    return { id: nextTabId++, root, space: spaceOf(root), path, text: '', saved: '', mtime: 0, dirty: false, format: { bom: false, crlf: false, utf8: true }, view: 'read', scroll: 0 };
+  }
+
+  // Put the tab in front away (saved, or its edits kept in its snapshot), leaving nothing in front.
+  async function leaveFront() {
+    await settleActive();
+    const t = activeTab();
+    snapshot(t);
+    if (space) spaceMemo.set(space, { tab: t?.id ?? spaceMemo.get(space)?.tab, scroll: $('#tree').scrollTop });
+    activeId = null; source = null;
+    clearTimeout(saveTimer);
+    Object.assign(state, { path: null, dirty: false });
+  }
+
+  // Go to a workspace (its path) or the loose files. `show`: put its last tab in front (or its
+  // empty page); a caller about to open a file there says false. `fresh`: a workspace you just
+  // added, which opens its README if it has one.
+  async function switchSpace(k, { show = true, fresh = false } = {}) {
+    if (k !== LOOSE && !spaces.some((w) => w.path === k)) return false;
+    if (!(await loadSpace(k))) return false;
+    if (k !== space) {
+      await leaveFront();
+      space = k;
+      renderTabs();
+      rememberTabs();
+    }
+    if (!show || activeTab()) { renderTree(); return true; }
+    const list = spaceTabs(k), memo = spaceMemo.get(k);
+    const t = list.find((x) => x.id === memo?.tab) || list[list.length - 1];
+    // A workspace you just added opens its README (or index) if it has one at the top.
+    const readme = fresh && spaceSrc()?.files.find((f) => /^(readme|index)\.(md|markdown)$/i.test(f));
+    if (t) await restore(t);
+    else if (readme) await openTab(spaceSrc().rootId, readme);
+    else showSpaceEmpty();
+    return true;
+  }
+
+  // Open a file of one of the window's folders, in its space: in the tab in front, or a new tab
+  // (`newTab`), or its own tab if it's open. `hash`: a heading to scroll to.
+  async function goTo(root, path, { newTab: fresh = false, hash = null } = {}) {
+    if (!sources.has(root)) await syncRoots();
+    const k = spaceOf(root);
+    if (!k) return;
+    if (k !== space) {
+      if (k !== LOOSE && !spaces.some((w) => w.path === k)) await loadRecents();
+      if (!(await switchSpace(k, { show: false }))) return;
+      fresh = true; // in another space: a tab of its own there
+    }
+    const existing = path && findTab(root, path);
+    if (existing) await activateTab(existing.id);
+    else if (fresh || !activeTab()) await openTab(root, path);
+    else await navigate(root, path);
+    if (!activeTab()) await switchSpace(k); // it couldn't be opened: show what the space had
+    if (hash && state.path === path) scrollToId(hash);
+  }
+
+  // A link in the document: it opens where the app says the file belongs (a workspace inside
+  // this one, or a folder of its own for a loose file's subfolder), checked by the app first.
+  async function followLink(target, hash, fresh) {
+    const root = source?.rootId;
+    if (root == null) return;
+    const [spot] = await invoke('place', { items: [{ root, path: target }] }).catch(() => []);
+    if (!spot) { toast('Folio can’t open that link'); return; }
+    await goTo(spot.root, spot.path, { newTab: fresh, hash });
+  }
+
+  // Nothing open in this space: its files are in the sidebar.
+  function showSpaceEmpty() {
+    activeId = null; source = null;
+    Object.assign(state, { path: null, text: '', saved: '', dirty: false, mtime: 0 });
+    hideBanner();
+    editor?.load('');
+    if (state.view !== 'read') setView('read');
+    renderTree(); updateNewFileButton(); renderTabs(); reportDocState(); renderCrumbs();
+    if (!space) { showWelcome(); return; }
+    document.title = `${spaceName(space)} — Folio`;
+    document.body.classList.add('empty');
+    const n = space === LOOSE ? 0 : spaceSrc()?.files.length || 0;
+    doc.innerHTML = `<div class="error-state"><h2>${escapeHtml(spaceName(space))}</h2><p>${space === LOOSE
+      ? 'No loose files are open.'
+      : n ? `${n} Markdown file${n === 1 ? '' : 's'}. Choose one in the sidebar, or press ${MOD}P to find one.` : 'No Markdown files here yet. Use the new-file button in the sidebar to start one.'}</p></div>`;
+  }
+
+  // The workspace list changed (one added, removed or moved, here or in another window). Tabs
+  // of a workspace that left the list go where their files belong now (an outer workspace, or
+  // the loose files), and loose files inside a workspace that came move into it, edits and all.
+  let knownSpaces = null;
+  async function reconcile() {
+    const key = spaces.map((w) => w.path).sort().join('\n'); // which ones, not their order
+    if (knownSpaces === null || key === knownSpaces) { knownSpaces = key; return; }
+    knownSpaces = key;
+    const listed = new Set(spaces.map((w) => w.path));
+    for (const k of [...loadedSpaces]) {
+      if (k !== LOOSE && !listed.has(k)) { loadedSpaces.delete(k); ownedSpaces.delete(k); spaceRoot.delete(k); spaceMemo.delete(k); }
+    }
+    const wasFront = activeTab();
+    if (wasFront) snapshot(wasFront);
+    // An empty tab of a workspace that went has nothing to keep.
+    for (const t of tabs.filter((x) => x.space !== LOOSE && !listed.has(x.space) && !pathOf(x))) {
+      tabs.splice(tabs.indexOf(t), 1);
+      if (t.id === activeId) { activeId = null; source = null; }
+    }
+    const move = tabs.filter((t) => t.space === LOOSE || !listed.has(t.space));
+    const spots = move.length ? await invoke('place', { items: move.map((t) => ({ root: t.root, path: pathOf(t) })) }).catch(() => []) : [];
+    await syncRoots();
+    move.forEach((t, i) => {
+      const s = spots[i];
+      if (s && sources.has(s.root)) { t.root = s.root; t.path = s.path; }
+      t.space = spaceOf(t.root) || LOOSE;
+      if (t.space !== LOOSE && !listed.has(t.space)) t.space = LOOSE; // couldn't be placed: kept as it is
+      if (t.id === activeId) { source = sources.get(t.root); state.path = t.path; }
+    });
+    // The spaces tabs moved to are this window's now too (so their tabs are remembered).
+    for (const k of new Set(move.map((t) => t.space))) await loadSpace(k);
+    const front = activeTab();
+    if (front) space = front.space;
+    else if (space && space !== LOOSE && !listed.has(space)) space = null;
+    if (!front) showSpaceEmpty();
+    releaseRoots();
+    renderTree(); renderTabs(); updateTitle(); renderCrumbs(); updateNewFileButton();
+    if (front && move.includes(front) && state.path) revealInTree(state.path);
+    rememberTabs();
+  }
+
+  // "Add folder as workspace" on a loose file: its folder joins the list, its loose files move
+  // there, and the workspace comes to the front with that file.
+  function promoteTab(id) {
+    return queue(async () => {
+      const t = tabs.find((x) => x.id === id);
+      if (!t) return;
+      let path;
+      try { path = await invoke('promote', { root: t.root }); } catch (e) { toast(e.message); return; }
+      await loadRecents();
+      if (tabs.includes(t) && t.space === path) await activateTab(id);
+      else await switchSpace(path);
+      toast(`Added ${spaceName(path)} to your workspaces`);
+    });
+  }
+
+  // Remember the tabs of each space this window has (paths only) for the next time Folio opens.
+  let rememberT = 0;
+  function rememberTabs(now = false) {
+    if (!TAURI) return;
+    clearTimeout(rememberT);
+    const send = () => {
+      const list = [...new Set([...ownedSpaces, ...tabs.map((t) => t.space)])].map((k) => {
+        const own = spaceTabs(k).filter((t) => pathOf(t));
+        const front = k === space ? activeId : spaceMemo.get(k)?.tab;
+        const at = own.findIndex((t) => t.id === front);
+        return { space: k === LOOSE ? null : k, tabs: own.map((t) => ({ root: t.root, path: pathOf(t) })), active: at < 0 ? null : at };
+      }).filter((s) => s.tabs.length || ownedSpaces.has(s.space ?? LOOSE));
+      return invoke('remember_tabs', { front: space, spaces: list }).catch(() => {});
+    };
+    if (now) return send();
+    rememberT = setTimeout(send, 400);
+  }
 
   /* -------------------------------------------- files changed since you looked */
   // Files of the folders open in this window that changed on disk, or went, while you were
@@ -2664,10 +2969,11 @@
   function paintChanged() {
     for (const [k, e] of changed) if (e.src.closed) changed.delete(k); // its folder closed
     const live = (src, f) => { const e = changed.get(keyOf(src, f)); return !!e && !e.gone; };
-    for (const r of $$('#tree .tree-row.file')) r.classList.toggle('changed', !!source && live(source, r.dataset.file));
-    const here = source ? [...changed.values()].filter((e) => e.src === source && !e.gone).map((e) => e.path) : [];
+    const shown = treeSrc(); // the folder the sidebar lists
+    for (const r of $$('#tree .tree-row.file, #tree .tree-row.recent')) r.classList.toggle('changed', !!shown && live(shown, r.dataset.file ?? r.dataset.recent));
+    const here = shown ? [...changed.values()].filter((e) => e.src === shown && !e.gone).map((e) => e.path) : [];
     for (const r of $$('#tree .tree-row.folder')) r.classList.toggle('changed', here.some((p) => p.startsWith(r.dataset.dir + '/')));
-    for (const el of $$('#tabbar .tab')) {
+    for (const el of $$('#tabbar .tab, #tree .tree-row.loose')) {
       const t = tabs.find((x) => x.id === +el.dataset.tab);
       el.classList.toggle('changed', !!t && t.id !== activeId && !!t.path && live(sources.get(t.root), t.path));
     }
@@ -2693,8 +2999,10 @@
   const FOLLOW_IDLE = 4000;
   let followNext = null, followT = 0, lastInput = 0;
   for (const ev of ['keydown', 'mousedown', 'wheel', 'touchstart']) addEventListener(ev, () => { lastInput = Date.now(); }, { capture: true, passive: true });
+  // In the app it follows the space in front: it doesn't switch workspaces under you.
   function follow(src, path) {
     if (!settings.follow || !src) return;
+    if (src.kind === 'app' && spaceOf(src.rootId) !== space) return;
     followNext = { src, path };
     clearTimeout(followT); followT = setTimeout(followNow, 600);
   }
@@ -2708,7 +3016,7 @@
     followNext = null;
     if (n.src.closed) return;
     if (!inFront(n.src, n.path)) {
-      if (n.src.kind === 'app') await navigate(n.src.rootId, n.path);
+      if (n.src.kind === 'app') { if (spaceOf(n.src.rootId) === space) await goTo(n.src.rootId, n.path); }
       else if (n.src === source) await openFile(n.path);
     }
     if (!inFront(n.src, n.path) || !hunks.length) return;
@@ -2733,7 +3041,7 @@
       else { changed.delete(k); paintChanged(); toast(`${basename(it.path)} was deleted`); }
       return;
     }
-    if (it.src.kind === 'app') await ((e.metaKey || e.ctrlKey) ? openTab(it.src.rootId, it.path) : navigate(it.src.rootId, it.path));
+    if (it.src.kind === 'app') await goTo(it.src.rootId, it.path, { newTab: e.metaKey || e.ctrlKey });
     else if (it.src === source) await openFile(it.path);
   });
 
@@ -2742,11 +3050,13 @@
     for (const info of list) if (!sources.has(info.id)) sources.set(info.id, await connectApp(info));
     for (const [id, src] of [...sources]) if (!list.some((i) => i.id === id)) { src.closed = true; sources.delete(id); }
   }
-  // Stop watching folders no tab uses any more.
+  // Stop watching folders no tab uses any more. A workspace this window has shown stays open,
+  // so going back to it is quick.
   function releaseRoots() {
     let gone = false;
+    const keep = new Set(spaces.map((w) => spaceRoot.get(w.path)));
     for (const id of [...sources.keys()]) {
-      if (!tabs.some((t) => t.root === id)) { sources.get(id).closed = gone = true; sources.delete(id); invoke('close_root', { root: id }).catch(() => {}); }
+      if (!keep.has(id) && !tabs.some((t) => t.root === id)) { sources.get(id).closed = gone = true; sources.delete(id); invoke('close_root', { root: id }).catch(() => {}); }
     }
     if (gone) paintChanged();
   }
@@ -2766,17 +3076,19 @@
       editorTop: editor && state.view !== 'read' ? editor.topLine() : null,
     });
   }
-  // Put a tab's snapshot in front.
+  // Put a tab's snapshot in front (in its space, which must be the one in front).
   async function restore(t) {
     ++openSeq;
     activeId = t.id;
     source = sources.get(t.root) || null;
+    const load = t.unloaded ? t.path : null; // brought back from last time: read it now
+    if (load) { delete t.unloaded; t.path = null; }
     Object.assign(state, { path: t.path, text: t.text, saved: t.saved, mtime: t.mtime, dirty: t.dirty, format: t.format });
     seenFile(); // it's in front now; its own marks show what changed
     retryDelay = 0;
     hideBanner();
     setSaveState(t.dirty ? 'unsaved' : 'saved');
-    document.body.classList.toggle('empty', !t.path);
+    document.body.classList.toggle('empty', !t.path && !load);
     if (editor) {
       if (t.editorState && t.editorState.doc.toString() === t.text) editor.view.setState(t.editorState);
       else editor.load(t.text);
@@ -2785,28 +3097,35 @@
     }
     if (t.view !== state.view) await setView(t.view);
     else await render();
-    if (!t.path) { doc.innerHTML = `<div class="error-state"><h2>No Markdown files here yet</h2><p>Use the new-file button in the sidebar, or File ▸ New File.</p></div>`; reviewPass(); }
+    if (!t.path && !load) { doc.innerHTML = `<div class="error-state"><h2>No Markdown files here yet</h2><p>Use the new-file button in the sidebar, or File ▸ New File.</p></div>`; reviewPass(); }
     requestAnimationFrame(() => {
       previewScroller().scrollTo({ top: t.scroll || 0, behavior: 'instant' });
       if (editor && t.editorTop) editor.scrollToLine(t.editorTop);
     });
-    updateTitle(); renderCrumbs(); renderTree(); updateSaveStatus(); updateNewFileButton(); renderTabs();
-    if (t.path) { revealInTree(t.path); markActiveInTree(); onFileChanged(t.path); } // catch changes made while it was in the back
+    updateTitle(); renderCrumbs(); renderTree(); updateSaveStatus(); updateNewFileButton(); renderTabs(); rememberTabs();
+    if (load) await openFile(load, { force: true });
+    else if (t.path) { revealInTree(t.path); markActiveInTree(); onFileChanged(t.path); } // catch changes made while it was in the back
   }
 
+  // Bring a tab to the front, going to its space if it's in another one.
   async function activateTab(id) {
     if (id === activeId) return;
     const t = tabs.find((x) => x.id === id);
     if (!t) return;
-    await settleActive();
-    snapshot(activeTab());
+    if (t.space !== space) {
+      if (!(await switchSpace(t.space, { show: false }))) return;
+    } else {
+      await settleActive();
+      snapshot(activeTab());
+    }
     await restore(t);
   }
 
   // Open a file in a new tab (or show its tab if it's already open).
   async function openTab(root, path) {
     if (!sources.has(root)) await syncRoots();
-    const existing = findTab(root, path);
+    if (spaceOf(root) !== space) return goTo(root, path, { newTab: true });
+    const existing = path && findTab(root, path);
     if (existing) return activateTab(existing.id);
     const src = sources.get(root);
     if (!src) return;
@@ -2815,7 +3134,7 @@
     if (again) return activateTab(again.id);
     await settleActive();
     snapshot(activeTab());
-    const t = { id: nextTabId++, root, path: null, text: '', saved: '', mtime: 0, dirty: false, format: { bom: false, crlf: false, utf8: true }, view: 'read', scroll: 0 };
+    const t = newTab(root, null);
     const at = tabs.indexOf(activeTab());
     tabs.splice(at < 0 ? tabs.length : at + 1, 0, t);
     await restore(t);
@@ -2825,7 +3144,8 @@
   // Open a file in the tab in front (sidebar clicks, links), or show its tab if it's open.
   async function navigate(root, path) {
     if (!sources.has(root)) await syncRoots();
-    const existing = findTab(root, path);
+    if (spaceOf(root) !== space) return goTo(root, path);
+    const existing = path && findTab(root, path);
     if (existing) return activateTab(existing.id);
     const t = activeTab();
     if (!t) return openTab(root, path);
@@ -2842,38 +3162,36 @@
     else await restore(Object.assign(t, { text: '', saved: '', dirty: false }));
   }
 
+  // Close a tab. ⌘W with no tab open here closes the window (asking about edits in other spaces).
   async function closeTab(id = activeId) {
     const t = tabs.find((x) => x.id === id);
-    if (!t) { if (!tabs.length) invoke('close_window'); return; }
+    if (!t) {
+      if (!tabs.length) invoke('close_window');
+      else if (await leaveAllTabs()) { await rememberTabs(true); invoke('close_window'); }
+      return;
+    }
     if (id !== activeId && t.dirty) await activateTab(id); // to save it, or ask about its edits
     if (id === activeId && !(await leaveCurrentFile())) return;
-    const i = tabs.indexOf(t);
-    tabs.splice(i, 1);
-    if (id !== activeId) { renderTabs(); reportDocState(); releaseRoots(); return; }
+    const near = spaceTabs(t.space), i = near.indexOf(t);
+    tabs.splice(tabs.indexOf(t), 1);
+    if (id !== activeId) { renderTabs(); renderTree(); reportDocState(); releaseRoots(); rememberTabs(); return; }
     activeId = null;
     clearTimeout(saveTimer);
-    const next = tabs[i] || tabs[i - 1];
+    const next = near[i + 1] || near[i - 1];
     if (next) await restore(next);
-    else showNoTabs();
+    else showSpaceEmpty();
     releaseRoots();
-  }
-
-  function showNoTabs() {
-    source = null;
-    Object.assign(state, { path: null, text: '', saved: '', dirty: false, mtime: 0 });
-    hideBanner();
-    editor?.load('');
-    if (state.view !== 'read') setView('read');
-    renderTree(); updateNewFileButton(); renderTabs(); showWelcome(); reportDocState();
+    rememberTabs();
   }
 
   function cycleTab(step) {
-    if (tabs.length < 2) return;
-    const i = tabs.findIndex((t) => t.id === activeId);
-    activateTab(tabs[(i + step + tabs.length) % tabs.length].id);
+    const list = spaceTabs(space);
+    if (list.length < 2) return;
+    const i = list.findIndex((t) => t.id === activeId);
+    activateTab(list[(i + step + list.length) % list.length].id);
   }
 
-  // Close every tab before the window closes: save, or ask about unsaved edits.
+  // Before the window closes: save every tab, or ask about its unsaved edits, in every space.
   async function leaveAllTabs() {
     for (const t of [...tabs]) {
       if (t.id !== activeId && !t.dirty) continue;
@@ -2884,25 +3202,30 @@
     return true;
   }
 
-  // The tab bar sits in the top bar once two or more tabs are open.
-  function tabLabel(t) {
-    const name = t.path ? basename(t.path).replace(MD_RE, '') : (sources.get(t.root)?.name || 'Folio');
-    const twin = t.path && tabs.some((o) => o !== t && o.path && basename(o.path) === basename(t.path));
-    return { name, where: twin ? sources.get(t.root)?.name || '' : '' };
+  // The tab bar sits in the top bar once the space in front has two or more tabs. Tabs of files
+  // with the same name show their folder's name too.
+  function tabLabel(t, list) {
+    const src = sources.get(t.root), p = pathOf(t);
+    const name = p ? basename(p).replace(MD_RE, '') : (src?.name || 'Folio');
+    const twin = p && list.some((o) => o !== t && pathOf(o) && basename(pathOf(o)) === basename(p));
+    const folder = p && p.includes('/') ? basename(dirname(p)) : src?.name || '';
+    return { name, where: twin ? folder : '' };
   }
   function renderTabs() {
     const bar = $('#tabbar');
     if (!bar) return;
-    const show = TAURI && tabs.length > 1;
+    const list = spaceTabs(space);
+    const show = TAURI && list.length > 1;
     bar.hidden = !show;
     document.body.classList.toggle('has-tabs', show);
+    if (TAURI) renderSpaces();
     if (!show) { bar.innerHTML = ''; return; }
-    bar.innerHTML = tabs.map((t) => {
+    bar.innerHTML = list.map((t) => {
       const on = t.id === activeId;
       const dirty = on ? state.dirty : t.dirty;
-      const { name, where } = tabLabel(t);
+      const { name, where } = tabLabel(t, list);
       const src = sources.get(t.root);
-      const tip = src ? `${src.info.root}/${t.path || ''}` : name;
+      const tip = src ? `${src.info.root}/${pathOf(t) || ''}` : name;
       return `<div class="tab${on ? ' on' : ''}${dirty ? ' dirty' : ''}" role="tab" aria-selected="${on}" data-tab="${t.id}" title="${escapeHtml(tip)}">
         <span class="tab-name">${escapeHtml(name)}${where ? ` <span class="tab-where">${escapeHtml(where)}</span>` : ''}</span>
         <button type="button" class="tab-close" data-close="${t.id}" aria-label="Close ${escapeHtml(name)}" title="Close tab (${MOD}W)">${ICON.x}<span class="tab-dot"></span></button>
@@ -2924,12 +3247,16 @@
       if (!drag) return;
       if (!drag.moved && Math.abs(e.clientX - drag.x) < 5) return;
       drag.moved = true;
-      // Move the dragged tab to where the pointer is.
-      const els = [...bar.querySelectorAll('.tab')];
+      // Move the dragged tab to where the pointer is (among this space's tabs).
+      const els = [...bar.querySelectorAll('.tab')], list = spaceTabs(space);
       const to = els.findIndex((el) => { const r = el.getBoundingClientRect(); return e.clientX < r.left + r.width / 2; });
-      const from = tabs.findIndex((t) => t.id === drag.id);
-      let dest = to < 0 ? tabs.length - 1 : to > from ? to - 1 : to;
-      if (dest !== from) { const [t] = tabs.splice(from, 1); tabs.splice(dest, 0, t); renderTabs(); }
+      const from = list.findIndex((t) => t.id === drag.id);
+      const dest = to < 0 ? list.length - 1 : to > from ? to - 1 : to;
+      if (dest === from) return;
+      const [t] = list.splice(from, 1); list.splice(dest, 0, t);
+      let j = 0;
+      for (let i = 0; i < tabs.length; i++) if (tabs[i].space === space) tabs[i] = list[j++];
+      renderTabs(); rememberTabs();
     });
     const end = (e) => {
       if (!drag) return;
@@ -2944,26 +3271,28 @@
       const tab = e.target.closest('.tab');
       if (!tab || !TAURI) return;
       const id = +tab.dataset.tab;
-      contextMenu(e, [['Close Tab', () => closeTab(id)], ['Close Other Tabs', async () => { for (const t of tabs.filter((x) => x.id !== id)) await closeTab(t.id); }],
-        '-', ['Show in Finder', () => { const t = tabs.find((x) => x.id === id); if (t?.path) invoke('reveal', { root: t.root, path: t.path }).catch((err) => toast(err.message)); }]]);
+      contextMenu(e, [['Close Tab', () => closeTab(id)], ['Close Other Tabs', async () => { for (const t of spaceTabs(space).filter((x) => x.id !== id)) await closeTab(t.id); }],
+        '-', ['Show in Finder', () => { const t = tabs.find((x) => x.id === id), p = t && pathOf(t); if (p) invoke('reveal', { root: t.root, path: p }).catch((err) => toast(err.message)); }]]);
     });
   }
 
-  // Files the app asks this window to open (Finder, the Open dialog, drops, the sidebar).
+  // Files and folders the app asks this window to open (Finder, the Open dialog, drops, Open
+  // Recent): each opens in its space, which comes to the front.
   let draining = Promise.resolve();
   function drainPending() {
-    draining = draining.then(async () => {
+    return queue(async () => {
       const items = await invoke('take_pending').catch(() => []);
       if (!items.length) return;
       await syncRoots();
       for (const it of items) {
-        const path = it.path ?? null;
-        if (it.here) await navigate(it.root, path);
-        else await openTab(it.root, path);
+        const k = spaceOf(it.root);
+        if (!k) continue;
+        if (k !== LOOSE && !spaces.some((w) => w.path === k)) await loadRecents(); // just added
+        if (it.path == null) await switchSpace(k, { fresh: it.fresh });
+        else await goTo(it.root, it.path, { newTab: !it.here });
       }
       releaseRoots(); // a folder that came with a file whose tab was already open
     });
-    return draining;
   }
 
   /* ------------------------------------------------------------ desktop app */
@@ -2976,7 +3305,7 @@
       case 'new_file': startNewFile(); break;
       case 'find_file': openQuick(); break;
       case 'version_history': if (state.path) openHistory(state.path); break;
-      case 'deleted_files': openDeleted(); break;
+      case 'deleted_files': openDeleted(spaceSrc()?.rootId ?? source?.rootId); break;
       case 'save': save({ manual: true }); break;
       case 'print': printDoc(); break;
       case 'copy_markdown': if (state.text) copyText(state.text).then(() => toast('Markdown copied')); break;
@@ -2986,7 +3315,7 @@
       case 'close_tab': closeTab(); break;
       case 'next_tab': cycleTab(1); break;
       case 'prev_tab': cycleTab(-1); break;
-      case 'new_tab': if (source) { quickNewTab = true; openQuick(); } else openFilePicker(); break;
+      case 'new_tab': if (quickSrc()) { quickNewTab = true; openQuick(); } else openFilePicker(); break;
       case 'sidebar': setSetting('sidebar', !settings.sidebar); break;
       case 'bigger': setSetting('size', Math.min(24, settings.size + 1)); break;
       case 'smaller': setSetting('size', Math.max(13, settings.size - 1)); break;
@@ -2998,7 +3327,7 @@
     // Events meant for this window only. (The plain `listen` hears events sent to *any* window,
     // which made one window's "open this file" or menu command run in every window.)
     $('#openBtn').hidden = false;
-    $('#sideSwitch').hidden = false;
+    $('#spaces').hidden = false;
     updateNewFileButton();
     const me = TAURI.webviewWindow.getCurrentWebviewWindow();
     const listen = (event, handler) => me.listen(event, handler);
@@ -3014,14 +3343,13 @@
         const src = sources.get(e.payload?.root);
         if (!src) return;
         await src.refresh();
-        if (src === source) renderTree();
-        syncDirs(src); // a subfolder that came back is listed again
+        if (src === treeSrc() || src === source) renderTree();
       }),
       listen('folio:pending', () => drainPending()),
       listen('folio:menu', (e) => menuAction(e.payload)),
-      TAURI.event.listen('folio:recents', () => loadRecents()), // sent to every window
+      TAURI.event.listen('folio:recents', () => queue(loadRecents)), // sent to every window
       listen('folio:ctx', (e) => ctxActions[e.payload]?.()),
-      listen('folio:close-requested', async () => { if (await leaveAllTabs()) invoke('close_window'); }),
+      listen('folio:close-requested', async () => { if (await leaveAllTabs()) { await rememberTabs(true); invoke('close_window'); } }),
       // Files dragged onto this window arrive from the app, with their real paths.
       TAURI.webview.getCurrentWebview().onDragDropEvent((e) => {
         const { type, paths } = e.payload;
@@ -3043,7 +3371,7 @@
       if (/^(https?:|mailto:)/i.test(href)) invoke('open_url', { url: a.href }).catch((err) => toast(err.message));
       else toast('Folio only opens web and email links');
     });
-    loadRecents();
+    await loadRecents();
   }
 
   /* ---------------------------------------------------------------- boot */
@@ -3053,8 +3381,16 @@
     applySettings();
     if (TAURI) {
       await setUpApp();
+      // The tabs from last time come back first (in the background), then whatever the app was
+      // asked to open (a file double-clicked in Finder), which comes to the front.
+      await queue(async () => {
+        const last = await invoke('resume').catch(() => ({}));
+        if (last.loose) await loadSpace(LOOSE);
+        const k = last.current || (last.loose ? LOOSE : null);
+        if (k) await switchSpace(k);
+      });
       await drainPending();
-      if (!tabs.length) { renderTree(); showWelcome(); }
+      if (!space) showSpaceEmpty();
       return;
     }
     source = await connectServer();
